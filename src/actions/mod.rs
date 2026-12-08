@@ -6,6 +6,7 @@ pub mod launch;
 pub mod osc;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -31,14 +32,26 @@ pub enum ActionError {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ActionDispatcher {
-    actions: HashMap<String, ActionConfig>,
+    actions: Arc<Mutex<HashMap<String, ActionConfig>>>,
     event_tx: broadcast::Sender<AppEvent>,
 }
 
 impl ActionDispatcher {
     pub fn new(configs: Vec<ActionConfig>, event_tx: broadcast::Sender<AppEvent>) -> Self {
         let actions = configs.into_iter().map(|cfg| (cfg.id.clone(), cfg)).collect();
-        Self { actions, event_tx }
+        Self {
+            actions: Arc::new(Mutex::new(actions)),
+            event_tx,
+        }
+    }
+
+    /// Dynamically register additional actions discovered during live app rescan.
+    pub fn register_actions(&self, configs: Vec<ActionConfig>) {
+        if let Ok(mut map) = self.actions.lock() {
+            for cfg in configs {
+                map.insert(cfg.id.clone(), cfg);
+            }
+        }
     }
 
     /// Spawn asynchronous execution for a configured action by ID.
@@ -46,8 +59,9 @@ impl ActionDispatcher {
     pub fn trigger(&self, action_id: &str) -> Result<(), ActionError> {
         let action = self
             .actions
-            .get(action_id)
-            .cloned()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(action_id).cloned())
             .ok_or_else(|| ActionError::NotFound(action_id.to_string()))?;
 
         let tx = self.event_tx.clone();

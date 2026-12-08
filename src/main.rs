@@ -115,10 +115,17 @@ async fn main() -> Result<()> {
         .collect();
     supervisor_inner.start_enabled(&enabled_ids, &store);
     sync_widget_registry(&store, &supervisor_inner, &config, &locales_root);
+    let mut active_poll_ids: std::collections::HashSet<String> = discovered
+        .poll_specs
+        .iter()
+        .map(|s| s.widget_id.clone())
+        .collect();
     spawn_outbound_pollers(discovered.poll_specs, store.clone());
 
     let shared_config = Arc::new(Mutex::new(config.clone()));
     let shared_supervisor = Arc::new(Mutex::new(supervisor_inner));
+    let dispatcher = ActionDispatcher::new(all_actions, event_tx.clone());
+    let dispatcher_sync = dispatcher.clone();
 
     // Sync action feedback (plus immediate HTTP response mapping) & notifications into State Store.
     let (hud_notif_tx, hud_notif_rx) = mpsc::unbounded_channel::<NotificationEvent>();
@@ -129,7 +136,7 @@ async fn main() -> Result<()> {
     let sup_sync = Arc::clone(&shared_supervisor);
     let cfg_sync = Arc::clone(&shared_config);
     let locales_sync = locales_root.clone();
-    let action_response_maps = discovered.action_response_maps;
+    let mut action_response_maps = discovered.action_response_maps;
     tokio::spawn(async move {
         let mut notifications: Vec<Value> = Vec::new();
         while let Ok(ev) = event_rx.recv().await {
@@ -168,6 +175,18 @@ async fn main() -> Result<()> {
                         if let Ok(mut m) = manifests_sync.lock() {
                             *m = sup.manifests_clone();
                         }
+                        dispatcher_sync.register_actions(res.actions);
+                        for (k, v) in res.action_response_maps {
+                            action_response_maps.insert(k, v);
+                        }
+                        let new_polls: Vec<_> = res
+                            .poll_specs
+                            .into_iter()
+                            .filter(|s| active_poll_ids.insert(s.widget_id.clone()))
+                            .collect();
+                        if !new_polls.is_empty() {
+                            spawn_outbound_pollers(new_polls, store_sync.clone());
+                        }
                         sync_widget_registry(&store_sync, &sup, &cfg, &locales_sync);
                         info!(count = res.manifests.len(), "rescanned apps directory live");
                     }
@@ -178,7 +197,6 @@ async fn main() -> Result<()> {
     });
 
     // Bridge declarative skin UI commands (actions, widget events, and `sys:*` settings commands).
-    let dispatcher = ActionDispatcher::new(all_actions, event_tx.clone());
     let router_cmd = router.clone();
     let cfg_cmd = Arc::clone(&shared_config);
     let sup_cmd = Arc::clone(&shared_supervisor);

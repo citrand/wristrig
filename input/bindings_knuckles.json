@@ -63,12 +63,18 @@
     "/actions/trigger": {
       "sources": [
         {
-          "inputs": { "pull": { "output": "/actions/trigger/in/trigger_capture" } },
+          "inputs": {
+            "pull": { "output": "/actions/trigger/in/trigger_capture" },
+            "click": { "output": "/actions/trigger/in/trigger_click_capture" }
+          },
           "mode": "trigger",
           "path": "/user/hand/left/input/trigger"
         },
         {
-          "inputs": { "pull": { "output": "/actions/trigger/in/trigger_capture" } },
+          "inputs": {
+            "pull": { "output": "/actions/trigger/in/trigger_capture" },
+            "click": { "output": "/actions/trigger/in/trigger_click_capture" }
+          },
           "mode": "trigger",
           "path": "/user/hand/right/input/trigger"
         }
@@ -77,12 +83,18 @@
     "/actions/stick": {
       "sources": [
         {
-          "inputs": { "position": { "output": "/actions/stick/in/stick_capture" } },
+          "inputs": {
+            "position": { "output": "/actions/stick/in/stick_capture" },
+            "click": { "output": "/actions/stick/in/stick_click_capture" }
+          },
           "mode": "joystick",
           "path": "/user/hand/left/input/thumbstick"
         },
         {
-          "inputs": { "position": { "output": "/actions/stick/in/stick_capture" } },
+          "inputs": {
+            "position": { "output": "/actions/stick/in/stick_capture" },
+            "click": { "output": "/actions/stick/in/stick_click_capture" }
+          },
           "mode": "joystick",
           "path": "/user/hand/right/input/thumbstick"
         }
@@ -98,6 +110,16 @@
         {
           "inputs": { "force": { "output": "/actions/grip/in/grip_capture" } },
           "mode": "force_sensor",
+          "path": "/user/hand/right/input/grip"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/grip/in/grip_click_capture" } },
+          "mode": "grab",
+          "path": "/user/hand/left/input/grip"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/grip/in/grip_click_capture" } },
+          "mode": "grab",
           "path": "/user/hand/right/input/grip"
         }
       ]

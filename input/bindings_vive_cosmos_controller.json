@@ -1,0 +1,144 @@
+{
+  "name": "WristRig Vive Cosmos Default",
+  "controller_type": "vive_cosmos_controller",
+  "bindings": {
+    "/actions/main": {
+      "sources": [
+        {
+          "inputs": { "pull": { "output": "/actions/main/in/trigger_pull" } },
+          "mode": "trigger",
+          "path": "/user/hand/left/input/trigger"
+        },
+        {
+          "inputs": { "pull": { "output": "/actions/main/in/trigger_pull" } },
+          "mode": "trigger",
+          "path": "/user/hand/right/input/trigger"
+        },
+        {
+          "inputs": { "position": { "output": "/actions/main/in/stick_scroll" } },
+          "mode": "joystick",
+          "path": "/user/hand/left/input/joystick"
+        },
+        {
+          "inputs": { "position": { "output": "/actions/main/in/stick_scroll" } },
+          "mode": "joystick",
+          "path": "/user/hand/right/input/joystick"
+        },
+        {
+          "inputs": { "pull": { "output": "/actions/main/in/grip_pull" } },
+          "mode": "trigger",
+          "path": "/user/hand/left/input/grip"
+        },
+        {
+          "inputs": { "pull": { "output": "/actions/main/in/grip_pull" } },
+          "mode": "trigger",
+          "path": "/user/hand/right/input/grip"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/main/in/right_click" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/y"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/main/in/right_click" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/b"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/main/in/middle_click" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/a"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/main/in/toggle_keyboard" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/x"
+        }
+      ]
+    },
+    "/actions/trigger": {
+      "sources": [
+        {
+          "inputs": {
+            "pull": { "output": "/actions/trigger/in/trigger_capture" },
+            "click": { "output": "/actions/trigger/in/trigger_click_capture" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/left/input/trigger"
+        },
+        {
+          "inputs": {
+            "pull": { "output": "/actions/trigger/in/trigger_capture" },
+            "click": { "output": "/actions/trigger/in/trigger_click_capture" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/right/input/trigger"
+        }
+      ]
+    },
+    "/actions/stick": {
+      "sources": [
+        {
+          "inputs": {
+            "position": { "output": "/actions/stick/in/stick_capture" },
+            "click": { "output": "/actions/stick/in/stick_click_capture" }
+          },
+          "mode": "joystick",
+          "path": "/user/hand/left/input/joystick"
+        },
+        {
+          "inputs": {
+            "position": { "output": "/actions/stick/in/stick_capture" },
+            "click": { "output": "/actions/stick/in/stick_click_capture" }
+          },
+          "mode": "joystick",
+          "path": "/user/hand/right/input/joystick"
+        }
+      ]
+    },
+    "/actions/grip": {
+      "sources": [
+        {
+          "inputs": {
+            "pull": { "output": "/actions/grip/in/grip_capture" },
+            "click": { "output": "/actions/grip/in/grip_click_capture" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/left/input/grip"
+        },
+        {
+          "inputs": {
+            "pull": { "output": "/actions/grip/in/grip_capture" },
+            "click": { "output": "/actions/grip/in/grip_click_capture" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/right/input/grip"
+        }
+      ]
+    },
+    "/actions/buttons": {
+      "sources": [
+        {
+          "inputs": { "click": { "output": "/actions/buttons/in/right_click_capture" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/y"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/buttons/in/right_click_capture" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/b"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/buttons/in/middle_click_capture" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/a"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/buttons/in/toggle_keyboard_capture" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/x"
+        }
+      ]
+    }
+  }
+}

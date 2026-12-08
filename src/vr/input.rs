@@ -179,7 +179,7 @@ impl VrInputManager {
                               set_s: VRActionSetHandle_t,
                               set_g: VRActionSetHandle_t,
                               set_b: VRActionSetHandle_t| {
-            if st.capturing_trigger {
+            if hovering || st.capturing_trigger {
                 sets.push(VRActiveActionSet_t {
                     ulActionSet: set_t,
                     ulRestrictedToDevice: dev,
@@ -188,7 +188,7 @@ impl VrInputManager {
                     nPriority: K_N_ACTION_SET_OVERLAY_GLOBAL_PRIORITY_MIN,
                 });
             }
-            if st.capturing_stick {
+            if hovering || st.capturing_stick {
                 sets.push(VRActiveActionSet_t {
                     ulActionSet: set_s,
                     ulRestrictedToDevice: dev,
@@ -197,7 +197,7 @@ impl VrInputManager {
                     nPriority: K_N_ACTION_SET_OVERLAY_GLOBAL_PRIORITY_MIN,
                 });
             }
-            if st.capturing_grip {
+            if hovering || st.capturing_grip {
                 sets.push(VRActiveActionSet_t {
                     ulActionSet: set_g,
                     ulRestrictedToDevice: dev,
@@ -206,7 +206,7 @@ impl VrInputManager {
                     nPriority: K_N_ACTION_SET_OVERLAY_GLOBAL_PRIORITY_MIN,
                 });
             }
-            if set_b != 0 && (hovering || st.right_pressed || st.middle_pressed) {
+            if set_b != 0 && (hovering || st.right_pressed || st.middle_pressed || st.kb_pressed) {
                 sets.push(VRActiveActionSet_t {
                     ulActionSet: set_b,
                     ulRestrictedToDevice: dev,
@@ -270,7 +270,7 @@ impl VrInputManager {
                 fn_tbl,
                 self.act_trigger_pull,
                 self.act_trigger_capture,
-                st.capturing_trigger,
+                hovering_panel || st.capturing_trigger,
                 restrict_device,
             )
         };
@@ -279,7 +279,7 @@ impl VrInputManager {
                 fn_tbl,
                 self.act_stick_scroll,
                 self.act_stick_capture,
-                st.capturing_stick,
+                hovering_panel || st.capturing_stick,
                 restrict_device,
             )
         };
@@ -289,7 +289,7 @@ impl VrInputManager {
                 fn_tbl,
                 self.act_grip_pull,
                 self.act_grip_capture,
-                st.capturing_grip,
+                hovering_panel || st.capturing_grip,
                 restrict_device,
             )
         };

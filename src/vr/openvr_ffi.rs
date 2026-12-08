@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use libloading::Library;
+use tracing::{info, warn};
 
 pub const VR_APPLICATION_OVERLAY: i32 = 2;
 pub const TRACKING_UNIVERSE_STANDING: i32 = 1;
@@ -388,6 +389,67 @@ type FnVRGetGenericInterface =
 type FnVRGetInitErrorDesc = unsafe extern "C" fn(EVRInitError) -> *const c_char;
 
 /// Live handle to `openvr_api.dll` and its `IVRSystem`, `IVROverlay`, and `IVRInput` tables.
+pub type EVRSettingsError = i32;
+
+#[repr(C)]
+pub struct VR_IVRSettings_FnTable {
+    pub GetSettingsErrorNameFromEnum:
+        unsafe extern "system" fn(eError: EVRSettingsError) -> *const c_char,
+    pub SetBool: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        bValue: bool,
+        peError: *mut EVRSettingsError,
+    ),
+    pub SetInt32: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        nValue: i32,
+        peError: *mut EVRSettingsError,
+    ),
+    pub SetFloat: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        flValue: f32,
+        peError: *mut EVRSettingsError,
+    ),
+    pub SetString: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        pchValue: *const c_char,
+        peError: *mut EVRSettingsError,
+    ),
+    pub GetBool: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        peError: *mut EVRSettingsError,
+    ) -> bool,
+    pub GetInt32: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        peError: *mut EVRSettingsError,
+    ) -> i32,
+    pub GetFloat: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        peError: *mut EVRSettingsError,
+    ) -> f32,
+    pub GetString: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        pchValue: *mut c_char,
+        unValueLen: u32,
+        peError: *mut EVRSettingsError,
+    ),
+    pub RemoveSection:
+        unsafe extern "system" fn(pchSection: *const c_char, peError: *mut EVRSettingsError),
+    pub RemoveKeyInSection: unsafe extern "system" fn(
+        pchSection: *const c_char,
+        pchSettingsKey: *const c_char,
+        peError: *mut EVRSettingsError,
+    ),
+}
+
 pub struct OpenVrClient {
     _lib: Library,
     shutdown_fn: FnVRShutdownInternal,
@@ -477,6 +539,14 @@ impl OpenVrClient {
             )
             .ok();
 
+            if let Ok(settings) = resolve_fn_table::<VR_IVRSettings_FnTable>(
+                &get_iface,
+                err_desc_fn.as_deref(),
+                &["FnTable:IVRSettings_003"],
+            ) {
+                ensure_global_action_set_priority(settings);
+            }
+
             Ok(Self {
                 _lib: lib,
                 shutdown_fn,
@@ -504,6 +574,33 @@ impl Drop for OpenVrClient {
         unsafe {
             (self.shutdown_fn)();
         }
+    }
+}
+
+/// Ensure SteamVR's `steamvr.globalActionSetPriority` setting is enabled so that WristRig's
+/// overlay-priority action sets can suppress VRChat / game inputs while hovering a WristRig panel.
+unsafe fn ensure_global_action_set_priority(settings: *const VR_IVRSettings_FnTable) {
+    let section = CString::new("steamvr").expect("static CString");
+    let key = CString::new("globalActionSetPriority").expect("static CString");
+    let mut err: EVRSettingsError = 0;
+    let enabled = unsafe { ((*settings).GetBool)(section.as_ptr(), key.as_ptr(), &mut err) };
+    if err == 0 && enabled {
+        info!("SteamVR globalActionSetPriority is already enabled (VR game input suppression active)");
+        return;
+    }
+    let mut set_err: EVRSettingsError = 0;
+    unsafe {
+        ((*settings).SetBool)(section.as_ptr(), key.as_ptr(), true, &mut set_err);
+    }
+    if set_err == 0 {
+        info!(
+            "enabled SteamVR globalActionSetPriority automatically; restart SteamVR once if VR game input suppression does not apply immediately"
+        );
+    } else {
+        warn!(
+            code = set_err,
+            "failed to enable SteamVR globalActionSetPriority; enable 'Enable global input from overlays' in SteamVR Settings -> Developer"
+        );
     }
 }
 

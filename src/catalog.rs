@@ -188,15 +188,34 @@ pub async fn download_and_apply_core_update(download_url: &str) -> Result<PathBu
         let cursor = Cursor::new(bytes.as_ref());
         let mut archive = zip::ZipArchive::new(cursor).context("invalid update ZIP archive")?;
         let mut extracted = false;
+        let exe_dir = current_exe.parent().map(|p| p.to_path_buf());
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
-            let name = file.name().to_ascii_lowercase();
-            if name.ends_with("wristrig.exe") {
+            if file.is_dir() {
+                continue;
+            }
+            let raw_name = file.name().replace('\\', "/");
+            let lower = raw_name.to_ascii_lowercase();
+            if lower.ends_with("wristrig.exe") {
                 let mut buf = Vec::new();
                 file.read_to_end(&mut buf)?;
                 fs::write(&new_exe, buf)?;
                 extracted = true;
-                break;
+            } else if let Some(rel) = lower
+                .find("/input/")
+                .map(|idx| &raw_name[idx + 1..])
+                .or_else(|| lower.starts_with("input/").then_some(raw_name.as_str()))
+            {
+                if let Some(dir) = &exe_dir {
+                    let dest = dir.join(rel);
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let mut buf = Vec::new();
+                    if file.read_to_end(&mut buf).is_ok() {
+                        let _ = fs::write(&dest, buf);
+                    }
+                }
             }
         }
         if !extracted {

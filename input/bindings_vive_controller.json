@@ -1,0 +1,108 @@
+{
+  "name": "WristRig Vive Controller Default",
+  "controller_type": "vive_controller",
+  "bindings": {
+    "/actions/main": {
+      "sources": [
+        {
+          "inputs": { "pull": { "output": "/actions/main/in/trigger_pull" } },
+          "mode": "trigger",
+          "path": "/user/hand/left/input/trigger"
+        },
+        {
+          "inputs": { "pull": { "output": "/actions/main/in/trigger_pull" } },
+          "mode": "trigger",
+          "path": "/user/hand/right/input/trigger"
+        },
+        {
+          "inputs": { "position": { "output": "/actions/main/in/stick_scroll" } },
+          "mode": "trackpad",
+          "path": "/user/hand/left/input/trackpad"
+        },
+        {
+          "inputs": { "position": { "output": "/actions/main/in/stick_scroll" } },
+          "mode": "trackpad",
+          "path": "/user/hand/right/input/trackpad"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/main/in/right_click" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/application_menu"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/main/in/toggle_keyboard" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/application_menu"
+        }
+      ]
+    },
+    "/actions/trigger": {
+      "sources": [
+        {
+          "inputs": {
+            "pull": { "output": "/actions/trigger/in/trigger_capture" },
+            "click": { "output": "/actions/trigger/in/trigger_click_capture" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/left/input/trigger"
+        },
+        {
+          "inputs": {
+            "pull": { "output": "/actions/trigger/in/trigger_capture" },
+            "click": { "output": "/actions/trigger/in/trigger_click_capture" }
+          },
+          "mode": "trigger",
+          "path": "/user/hand/right/input/trigger"
+        }
+      ]
+    },
+    "/actions/stick": {
+      "sources": [
+        {
+          "inputs": {
+            "position": { "output": "/actions/stick/in/stick_capture" },
+            "click": { "output": "/actions/stick/in/stick_click_capture" }
+          },
+          "mode": "trackpad",
+          "path": "/user/hand/left/input/trackpad"
+        },
+        {
+          "inputs": {
+            "position": { "output": "/actions/stick/in/stick_capture" },
+            "click": { "output": "/actions/stick/in/stick_click_capture" }
+          },
+          "mode": "trackpad",
+          "path": "/user/hand/right/input/trackpad"
+        }
+      ]
+    },
+    "/actions/grip": {
+      "sources": [
+        {
+          "inputs": { "click": { "output": "/actions/grip/in/grip_click_capture" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/grip"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/grip/in/grip_click_capture" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/grip"
+        }
+      ]
+    },
+    "/actions/buttons": {
+      "sources": [
+        {
+          "inputs": { "click": { "output": "/actions/buttons/in/right_click_capture" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/application_menu"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/buttons/in/toggle_keyboard_capture" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/application_menu"
+        }
+      ]
+    }
+  }
+}

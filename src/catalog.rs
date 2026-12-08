@@ -167,7 +167,10 @@ pub async fn check_core_update(core_repo: &str) -> Result<CoreUpdateInfo> {
 }
 
 /// Download a core update `.zip` or `.exe`, swap `wristrig.exe` -> `wristrig.exe.old`, and relaunch.
-pub async fn download_and_apply_core_update(download_url: &str) -> Result<()> {
+/// Download the release asset (ZIP containing `wristrig.exe` or raw `.exe`), atomically swap it into
+/// place over the currently running `wristrig.exe`, and return the updated executable path so the caller
+/// can cleanly stop managed child apps before relaunching.
+pub async fn download_and_apply_core_update(download_url: &str) -> Result<PathBuf> {
     let client = build_http_client()?;
     let bytes = client
         .get(download_url)
@@ -210,9 +213,8 @@ pub async fn download_and_apply_core_update(download_url: &str) -> Result<()> {
         return Err(err).context("failed to move updated wristrig.exe into place");
     }
 
-    info!(path = %current_exe.display(), "applied core update; relaunching WristRig");
-    let _ = std::process::Command::new(&current_exe).spawn();
-    std::process::exit(0);
+    info!(path = %current_exe.display(), "applied core update; ready to relaunch WristRig");
+    Ok(current_exe)
 }
 
 /// Fetch and merge one or more `registry.json` catalogs (HTTP(S) URL or local file path).

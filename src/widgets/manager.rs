@@ -289,6 +289,59 @@ pub struct DiscoveredWidgets {
     pub manifests: HashMap<String, WidgetManifest>,
 }
 
+/// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that
+/// managed child apps are automatically terminated by the kernel if WristRig exits unexpectedly.
+#[cfg(windows)]
+struct ChildJobObject(isize);
+
+#[cfg(windows)]
+impl ChildJobObject {
+    fn create() -> Option<Self> {
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        unsafe {
+            let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let res = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if res.is_err() {
+                let _ = windows::Win32::Foundation::CloseHandle(job);
+                return None;
+            }
+            Some(Self(job.0 as isize))
+        }
+    }
+
+    fn assign(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+        unsafe {
+            let job = HANDLE(self.0 as *mut std::ffi::c_void);
+            let proc_handle = HANDLE(child.as_raw_handle());
+            let _ = AssignProcessToJobObject(job, proc_handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJobObject {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.0 as *mut std::ffi::c_void));
+        }
+    }
+}
+
 /// Manages discovery of declarative widgets and lifecycle of managed widget child processes.
 pub struct ManagedWidgetSupervisor {
     widgets_root: PathBuf,
@@ -296,6 +349,8 @@ pub struct ManagedWidgetSupervisor {
     http_url: String,
     manifests: HashMap<String, WidgetManifest>,
     children: HashMap<String, Child>,
+    #[cfg(windows)]
+    child_job: Option<ChildJobObject>,
 }
 
 impl ManagedWidgetSupervisor {
@@ -306,6 +361,8 @@ impl ManagedWidgetSupervisor {
             http_url: format!("http://127.0.0.1:{http_port}"),
             manifests: HashMap::new(),
             children: HashMap::new(),
+            #[cfg(windows)]
+            child_job: ChildJobObject::create(),
         }
     }
 
@@ -848,6 +905,10 @@ impl ManagedWidgetSupervisor {
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn managed widget command '{}'", cmd_path.display()))?;
+        #[cfg(windows)]
+        if let Some(job) = &self.child_job {
+            job.assign(&child);
+        }
         info!(
             widget = %manifest.id,
             command = %cmd_path.display(),

@@ -420,11 +420,30 @@ fn handle_system_command(
             .and_then(|v| v.as_str().map(|s| s.to_string()))
         {
             let st = store.clone();
+            let sup_arc = Arc::clone(shared_supervisor);
+            let rt = router.clone();
             st.set("_updater", "status", Value::String("Updating...".into()));
             tokio::spawn(async move {
-                if let Err(err) = catalog::download_and_apply_core_update(&url).await {
-                    st.set("_updater", "status", Value::String("Update failed".into()));
-                    warn!(error = %err, "core update failed");
+                match catalog::download_and_apply_core_update(&url).await {
+                    Ok(exe_path) => {
+                        // Gracefully shut down and terminate all managed child apps before relaunching
+                        // so old desktop/keyboard processes never collide with the updated WristRig instance.
+                        rt.send_shutdown_all();
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        if let Ok(mut sup) = sup_arc.lock() {
+                            sup.stop_all(Some(&st));
+                        }
+                        let mut cmd = std::process::Command::new(&exe_path);
+                        if let Some(dir) = exe_path.parent() {
+                            cmd.current_dir(dir);
+                        }
+                        let _ = cmd.spawn();
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        st.set("_updater", "status", Value::String("Update failed".into()));
+                        warn!(error = %err, "core update failed");
+                    }
                 }
             });
         }

@@ -481,10 +481,26 @@ fn handle_system_command(
                 };
                 let st = store.clone();
                 let ev = event_tx.clone();
+                let kind_owned = kind.to_string();
+                let id_owned = id.to_string();
+                let sup_bg = Arc::clone(shared_supervisor);
+                let cfg_bg = Arc::clone(shared_config);
                 st.set("_registry", "catalog_status", Value::String(format!("Installing {name}...")));
                 tokio::spawn(async move {
                     match catalog::install_zip_package(&zip_url, sha.as_deref(), &target_dir).await {
                         Ok(()) => {
+                            if kind_owned == "app" {
+                                // Immediately rescan, auto-enable, and start the newly installed app!
+                                if let (Ok(mut sup), Ok(mut cfg)) = (sup_bg.lock(), cfg_bg.lock()) {
+                                    let _ = sup.scan_manifests();
+                                    if !cfg.widgets.is_enabled(&id_owned) {
+                                        cfg.widgets.toggle_enabled(&id_owned);
+                                        let _ = cfg.save_user_config();
+                                    }
+                                    sup.apply_widget_toggle(&id_owned, true, &st);
+                                }
+                            }
+                            let _ = ev.send(AppEvent::RescanApps);
                             st.set("_registry", "catalog_status", Value::String(format!("Installed {name}")));
                             let _ = ev.send(AppEvent::Notification(NotificationEvent {
                                 title: format!("Installed {name}"),

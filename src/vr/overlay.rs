@@ -164,6 +164,12 @@ pub struct OpenVrOverlayBackend {
     gaze: GazeHysteresis,
     #[cfg(target_os = "windows")]
     d3d11: Option<d3d11_tex::D3d11TextureUploader>,
+    /// Recycled D3D11 UI & video devices so we NEVER destroy an `ID3D11Device` while SteamVR/AMD
+    /// driver (`amdxx64.dll`) may still hold compositor references to previously bound textures.
+    #[cfg(target_os = "windows")]
+    recycled_d3d11: Vec<d3d11_tex::D3d11TextureUploader>,
+    #[cfg(target_os = "windows")]
+    recycled_video_d3d11: Vec<d3d11_tex::D3d11TextureUploader>,
 }
 
 impl OpenVrOverlayBackend {
@@ -254,6 +260,10 @@ impl OpenVrOverlayBackend {
             gaze,
             #[cfg(target_os = "windows")]
             d3d11,
+            #[cfg(target_os = "windows")]
+            recycled_d3d11: Vec::new(),
+            #[cfg(target_os = "windows")]
+            recycled_video_d3d11: Vec::new(),
         };
 
         backend.configure_overlay()?;
@@ -423,7 +433,10 @@ impl OpenVrOverlayBackend {
         }
 
         #[cfg(target_os = "windows")]
-        let d3d11 = d3d11_tex::D3d11TextureUploader::new().ok();
+        let d3d11 = self
+            .recycled_d3d11
+            .pop()
+            .or_else(|| d3d11_tex::D3d11TextureUploader::new().ok());
 
         self.floating.insert(
             id.to_string(),
@@ -467,7 +480,7 @@ impl OpenVrOverlayBackend {
     }
 
     pub fn close_floating_window(&mut self, id: &str) {
-        if let Some(slot) = self.floating.remove(id) {
+        if let Some(mut slot) = self.floating.remove(id) {
             unsafe {
                 let ov = &*self.client.overlay;
                 if let Some(vh) = slot.video_handle {
@@ -476,6 +489,21 @@ impl OpenVrOverlayBackend {
                 }
                 let _ = (ov.ClearOverlayTexture)(slot.handle);
                 let _ = (ov.DestroyOverlay)(slot.handle);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                slot.video_tex = None;
+                slot.video_local_tex = None;
+                if let Some(d) = slot.d3d11.take() {
+                    if !d.is_device_removed() {
+                        self.recycled_d3d11.push(d);
+                    }
+                }
+                if let Some(vd) = slot.video_d3d11.take() {
+                    if !vd.is_device_removed() {
+                        self.recycled_video_d3d11.push(vd);
+                    }
+                }
             }
             for slot_hover in &mut self.last_hover_targets {
                 let matches_closed = match slot_hover.as_ref() {
@@ -686,7 +714,10 @@ impl OpenVrOverlayBackend {
         #[cfg(target_os = "windows")]
         if let Some(vh) = slot.video_handle {
             if slot.video_d3d11.is_none() {
-                slot.video_d3d11 = d3d11_tex::D3d11TextureUploader::new_d3d11_only().ok();
+                slot.video_d3d11 = self
+                    .recycled_video_d3d11
+                    .pop()
+                    .or_else(|| d3d11_tex::D3d11TextureUploader::new_d3d11_only().ok());
             }
             if slot.video_shared_handle != shared_handle || slot.video_tex.is_none() {
                 if slot.video_failed_handle == shared_handle {

@@ -143,6 +143,10 @@ pub fn spawn_vr_runtime(
             let mut acc_video_ms: f32 = 0.0;
             let mut acc_wait_ms: f32 = 0.0;
             let mut uploaded_first_frame = false;
+            let mut last_ui_upload = Instant::now() - Duration::from_secs(1);
+            let mut ui_upload_ema_ms: f32 = 0.0;
+            let mut last_video_sync = Instant::now() - Duration::from_secs(1);
+            let mut video_sync_ema_ms: f32 = 0.0;
 
             while !thread_stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -258,10 +262,14 @@ pub fn spawn_vr_runtime(
 
                 // Handle 90Hz pointer hover/click/scroll across both wrist overlay and 3D floating windows.
                 let mut pending_cmds: Vec<SkinUiCommand> = Vec::new();
+                let mut had_urgent_ui_event = tick.toggle_keyboard_requested;
                 if tick.toggle_keyboard_requested {
                     pending_cmds.push(SkinUiCommand::ToggleWidgetFloat("keyboard".to_string()));
                 }
                 for targeted in tick.pointer_events {
+                    if !matches!(targeted.event, VrPointerEvent::Move { .. }) {
+                        had_urgent_ui_event = true;
+                    }
                     let cmd_opt = match targeted.target {
                         VrPointerTarget::Main => renderer.handle_pointer(targeted.event),
                         VrPointerTarget::Floating(win_id) => {
@@ -336,6 +344,9 @@ pub fn spawn_vr_runtime(
                     }
                 }
 
+                if !pending_cmds.is_empty() {
+                    had_urgent_ui_event = true;
+                }
                 for cmd in pending_cmds {
                     match cmd {
                         SkinUiCommand::OpenWindow(win_id) => {
@@ -656,10 +667,29 @@ pub fn spawn_vr_runtime(
                     }
                 }
 
-                // Re-render and upload wrist overlay only when UI or watched State Store namespaces changed.
+                // Re-render and upload wrist overlay & floating windows only when changed.
+                // Under heavy VR GPU load (e.g. VRChat at 97%+ GPU), SetOverlayTexture can block for 10-25ms;
+                // pace non-urgent hover repaints to 20-30Hz while keeping clicks/state changes immediate so
+                // pointer raycast and interaction stay 60-90 FPS responsive.
                 let t_rend = Instant::now();
                 let use_gpu_ui = backend.supports_gpu_ui();
-                if renderer.needs_render(&store) && (!tick.gaze.low_power || !uploaded_first_frame) {
+                let ui_min_interval_ms = if ui_upload_ema_ms >= 12.0 {
+                    50
+                } else if ui_upload_ema_ms >= 4.0 {
+                    33
+                } else {
+                    0
+                };
+                let allow_ui_upload = !uploaded_first_frame
+                    || had_urgent_ui_event
+                    || ui_min_interval_ms == 0
+                    || now.duration_since(last_ui_upload) >= Duration::from_millis(ui_min_interval_ms);
+                let mut did_ui_upload = false;
+                if allow_ui_upload
+                    && renderer.needs_render(&store)
+                    && (!tick.gaze.low_power || !uploaded_first_frame)
+                {
+                    did_ui_upload = true;
                     let (w, h, content_h, res) = if use_gpu_ui {
                         let (w, h, cmds, content_h) = renderer.render_gpu_commands(&store);
                         backend.set_content_height(content_h);
@@ -691,53 +721,80 @@ pub fn spawn_vr_runtime(
                 }
 
                 // Re-render and upload any visible 3D floating windows (hidden windows do zero work).
-                for (win_id, fr) in floating_renderers.iter_mut() {
-                    if floating_hidden.contains(win_id) {
-                        continue;
-                    }
-                    if fr.needs_render(&store) {
-                        let res = if use_gpu_ui {
-                            let (w, h, cmds, content_h) = fr.render_gpu_commands(&store);
-                            backend.set_floating_content_height(win_id, content_h);
-                            backend.submit_floating_gpu_ui_commands(win_id, w, h, cmds)
-                        } else {
-                            let (w, h, pixels, content_h) = fr.render(&store);
-                            backend.set_floating_content_height(win_id, content_h);
-                            backend.submit_floating_rgba(win_id, w, h, pixels)
-                        };
-                        if let Err(err) = res {
-                            warn!(window = %win_id, error = %err, "failed to upload floating window frame");
+                if allow_ui_upload {
+                    for (win_id, fr) in floating_renderers.iter_mut() {
+                        if floating_hidden.contains(win_id) {
+                            continue;
+                        }
+                        if fr.needs_render(&store) {
+                            did_ui_upload = true;
+                            let res = if use_gpu_ui {
+                                let (w, h, cmds, content_h) = fr.render_gpu_commands(&store);
+                                backend.set_floating_content_height(win_id, content_h);
+                                backend.submit_floating_gpu_ui_commands(win_id, w, h, cmds)
+                            } else {
+                                let (w, h, pixels, content_h) = fr.render(&store);
+                                backend.set_floating_content_height(win_id, content_h);
+                                backend.submit_floating_rgba(win_id, w, h, pixels)
+                            };
+                            if let Err(err) = res {
+                                warn!(window = %win_id, error = %err, "failed to upload floating window frame");
+                            }
                         }
                     }
                 }
 
-                acc_render_ms += t_rend.elapsed().as_secs_f32() * 1000.0;
+                let rend_ms = t_rend.elapsed().as_secs_f32() * 1000.0;
+                acc_render_ms += rend_ms;
+                if did_ui_upload {
+                    last_ui_upload = now;
+                    ui_upload_ema_ms = ui_upload_ema_ms * 0.6 + rend_ms * 0.4;
+                }
 
-                // Refresh zero-copy GPU shared-texture video overlays (skip hidden windows).
+                // Refresh zero-copy GPU shared-texture video overlays with adaptive GPU-load pacing
+                // (60Hz normally; 30Hz/20Hz when GPU is saturated so pointer tracking never stalls).
                 let t_vid = Instant::now();
-                for (win_id, vs) in &floating_video_sources {
-                    if floating_hidden.contains(win_id) {
-                        continue;
-                    }
-                    let handle = store
-                        .get_value(&vs.handle_key)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let w = store
-                        .get_value(&vs.width_key)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    let h = store
-                        .get_value(&vs.height_key)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    if handle != 0 && w > 0 && h > 0 {
-                        backend.sync_floating_gpu_video(win_id, handle, w, h, &vs.widget_id, &vs.target);
-                    } else {
-                        backend.clear_floating_gpu_video(win_id);
+                let video_min_interval_ms = if video_sync_ema_ms >= 12.0 {
+                    50
+                } else if video_sync_ema_ms >= 4.0 {
+                    33
+                } else {
+                    16
+                };
+                let mut did_video_sync = false;
+                if !floating_video_sources.is_empty()
+                    && now.duration_since(last_video_sync) >= Duration::from_millis(video_min_interval_ms)
+                {
+                    for (win_id, vs) in &floating_video_sources {
+                        if floating_hidden.contains(win_id) {
+                            continue;
+                        }
+                        let handle = store
+                            .get_value(&vs.handle_key)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let w = store
+                            .get_value(&vs.width_key)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u32;
+                        let h = store
+                            .get_value(&vs.height_key)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u32;
+                        if handle != 0 && w > 0 && h > 0 {
+                            did_video_sync = true;
+                            backend.sync_floating_gpu_video(win_id, handle, w, h, &vs.widget_id, &vs.target);
+                        } else {
+                            backend.clear_floating_gpu_video(win_id);
+                        }
                     }
                 }
-                acc_video_ms += t_vid.elapsed().as_secs_f32() * 1000.0;
+                let vid_ms = t_vid.elapsed().as_secs_f32() * 1000.0;
+                acc_video_ms += vid_ms;
+                if did_video_sync {
+                    last_video_sync = now;
+                    video_sync_ema_ms = video_sync_ema_ms * 0.6 + vid_ms * 0.4;
+                }
 
                 // Sync directly to SteamVR's 90/120Hz frame cadence (11ms cap avoids 33ms/30fps stalls).
                 // Update HUD notification settings live when toggled from CORE settings.

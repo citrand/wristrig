@@ -2603,6 +2603,12 @@ mod d3d11_tex {
 
             let device = device.context("D3D11 device missing")?;
             let context = context.context("D3D11 context missing")?;
+            // Elevate GPU scheduling priority so tiny overlay UI updates aren't starved behind 99% VR games.
+            if let Ok(dxgi_dev) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
+                unsafe {
+                    let _ = dxgi_dev.SetGPUThreadPriority(5);
+                }
+            }
             let d2d = crate::skin::d2d::D2dGpuSurface::new(device.clone(), context.clone()).ok();
 
             Ok(Self {
@@ -2633,9 +2639,16 @@ mod d3d11_tex {
                 )
                 .context("D3D11CreateDevice (video) failed")?;
             }
+            let device = device.context("D3D11 device missing")?;
+            let context = context.context("D3D11 context missing")?;
+            if let Ok(dxgi_dev) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
+                unsafe {
+                    let _ = dxgi_dev.SetGPUThreadPriority(5);
+                }
+            }
             Ok(Self {
-                device: device.context("D3D11 device missing")?,
-                context: context.context("D3D11 context missing")?,
+                device,
+                context,
                 texture: None,
                 d2d: None,
                 width: 0,

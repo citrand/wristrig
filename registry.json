@@ -48,6 +48,18 @@
       "min_wristrig_version": "0.1.0",
       "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-obs.zip",
       "sha256": ""
+    },
+    {
+      "id": "trueframe",
+      "name": "TrueFrame",
+      "version": "2026.12.9",
+      "author": "citrand",
+      "description": "Shows the photos you took in VRChat, in VR: a gallery by day, opened and closed from the wrist.",
+      "release_notes": "First release as an app of WristRig.",
+      "tags": ["photo", "gallery", "vrchat"],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/TrueFrame/releases/latest/download/wristrig-trueframe.zip",
+      "sha256": ""
     }
   ],
   "themes": []

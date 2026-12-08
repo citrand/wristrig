@@ -1,0 +1,20 @@
+{
+  "settings.language": "言語",
+  "settings.theme": "テーマ",
+  "settings.hand": "装着する手",
+  "settings.wrist_side": "装着位置",
+  "settings.opacity": "透明度",
+  "settings.panel_size": "パネルサイズ",
+  "settings.popup_alerts": "画面内通知",
+  "settings.alert_position": "通知の表示位置",
+  "settings.alert_duration": "通知の表示時間",
+  "val.auto": "自動 (OS)",
+  "val.left": "左手",
+  "val.right": "右手",
+  "val.back": "手の甲側",
+  "val.inner": "手のひら側",
+  "val.on": "オン",
+  "val.off": "オフ",
+  "val.bottom": "下部",
+  "val.top": "上部"
+}

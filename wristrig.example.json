@@ -1,0 +1,60 @@
+{
+  "theme": {
+    "active": "vision-glass",
+    "color": "blue",
+    "default_state": "compact",
+    "hot_reload": true
+  },
+  "wrist": {
+    "hand": "left",
+    "preset": "back_of_wrist",
+    "position_offset": [-0.065, -0.075, 0.0],
+    "rotation_offset": [0.0, 0.0, 45.0],
+    "width_meters": 0.135,
+    "curvature": 0.02,
+    "show_angle_deg": 55.0,
+    "hide_angle_deg": 75.0
+  },
+  "apps": {
+    "ws_port": 42100,
+    "http_port": 42101,
+    "osc_receive_enabled": false,
+    "osc_receive_port": 9001,
+    "enabled": []
+  },
+  "compat": {
+    "notification_bridge": {
+      "websocket_enabled": false,
+      "websocket_port": 42070,
+      "udp_enabled": false,
+      "udp_port": 42069
+    }
+  },
+  "actions": [
+    {
+      "id": "osc_toggle_example",
+      "label": "OSC Toggle",
+      "kind": "osc",
+      "target": "127.0.0.1:9000",
+      "address": "/avatar/parameters/WristRigToggle",
+      "args": [{ "type": "bool", "value": true }],
+      "timeout_ms": 1000
+    },
+    {
+      "id": "http_ping_example",
+      "label": "Local Webhook",
+      "kind": "http",
+      "method": "POST",
+      "url": "http://127.0.0.1:8765/api/event",
+      "timeout_ms": 1500
+    },
+    {
+      "id": "launch_steam_example",
+      "label": "Steam VR",
+      "kind": "launch",
+      "program": "steam://open/vr",
+      "args": [],
+      "timeout_ms": 3000
+    }
+  ]
+}

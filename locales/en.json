@@ -1,0 +1,20 @@
+{
+  "settings.language": "Language",
+  "settings.theme": "Theme",
+  "settings.hand": "Hand",
+  "settings.wrist_side": "Wrist Side",
+  "settings.opacity": "Opacity",
+  "settings.panel_size": "Panel Size",
+  "settings.popup_alerts": "Popup Alerts",
+  "settings.alert_position": "Alert Position",
+  "settings.alert_duration": "Alert Duration",
+  "val.auto": "AUTO",
+  "val.left": "LEFT",
+  "val.right": "RIGHT",
+  "val.back": "BACK",
+  "val.inner": "INNER",
+  "val.on": "ON",
+  "val.off": "OFF",
+  "val.bottom": "BOTTOM",
+  "val.top": "TOP"
+}

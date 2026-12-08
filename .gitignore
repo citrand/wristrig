@@ -1,0 +1,8 @@
+wristrig-notes/
+.vscode/
+/target/
+/dist/
+*.log
+wristrig.json
+apps/*/
+widgets/*/

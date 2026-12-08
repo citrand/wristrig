@@ -1,0 +1,106 @@
+{
+  "default_bindings": [
+    {
+      "controller_type": "oculus_touch",
+      "binding_url": "bindings_oculus_touch.json"
+    },
+    {
+      "controller_type": "knuckles",
+      "binding_url": "bindings_knuckles.json"
+    }
+  ],
+  "actions": [
+    {
+      "name": "/actions/main/in/trigger_pull",
+      "type": "vector1"
+    },
+    {
+      "name": "/actions/main/in/stick_scroll",
+      "type": "vector2"
+    },
+    {
+      "name": "/actions/main/in/grip_pull",
+      "type": "vector1"
+    },
+    {
+      "name": "/actions/main/in/right_click",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/main/in/middle_click",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/main/in/toggle_keyboard",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/trigger/in/trigger_capture",
+      "type": "vector1"
+    },
+    {
+      "name": "/actions/stick/in/stick_capture",
+      "type": "vector2"
+    },
+    {
+      "name": "/actions/grip/in/grip_capture",
+      "type": "vector1"
+    },
+    {
+      "name": "/actions/buttons/in/right_click_capture",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/buttons/in/middle_click_capture",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/buttons/in/toggle_keyboard_capture",
+      "type": "boolean"
+    }
+  ],
+  "action_sets": [
+    {
+      "name": "/actions/main",
+      "usage": "leftright"
+    },
+    {
+      "name": "/actions/trigger",
+      "usage": "leftright"
+    },
+    {
+      "name": "/actions/stick",
+      "usage": "leftright"
+    },
+    {
+      "name": "/actions/grip",
+      "usage": "leftright"
+    },
+    {
+      "name": "/actions/buttons",
+      "usage": "leftright"
+    }
+  ],
+  "localization": [
+    {
+      "language_tag": "en_US",
+      "/actions/main": "WristRig Main",
+      "/actions/trigger": "WristRig Trigger Capture",
+      "/actions/stick": "WristRig Stick Capture",
+      "/actions/grip": "WristRig Grip Capture",
+      "/actions/buttons": "WristRig Mouse Buttons Capture",
+      "/actions/main/in/trigger_pull": "Pointer Left Click (Trigger)",
+      "/actions/main/in/stick_scroll": "Panel Scroll (Thumbstick)",
+      "/actions/main/in/grip_pull": "Grab & Move Panel (Grip)",
+      "/actions/main/in/right_click": "Desktop Right Click (B / Y)",
+      "/actions/main/in/middle_click": "Desktop Middle Click (A)",
+      "/actions/main/in/toggle_keyboard": "Toggle Keyboard (X)",
+      "/actions/trigger/in/trigger_capture": "Capture Trigger Over Panel",
+      "/actions/stick/in/stick_capture": "Capture Stick Over Panel",
+      "/actions/grip/in/grip_capture": "Capture Grip Over Panel",
+      "/actions/buttons/in/right_click_capture": "Capture Right Click Over Panel",
+      "/actions/buttons/in/middle_click_capture": "Capture Middle Click Over Panel",
+      "/actions/buttons/in/toggle_keyboard_capture": "Capture Toggle Keyboard Over Panel"
+    }
+  ]
+}

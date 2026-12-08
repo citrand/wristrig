@@ -1,0 +1,5211 @@
+//! Flexbox (`taffy`) + `tiny-skia` + `ab_glyph` native skin renderer with 90Hz animations:
+//! - Smooth ease-out height transitions & content fade-in on state switches
+//! - Per-button smooth hover glow interpolation
+//! - Zero hardcoded coordinates or visual styles (100% driven by `skin.json`)
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use anyhow::{Context, Result};
+use serde_json::Value;
+use taffy::prelude::*;
+use tiny_skia::{
+    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, SpreadMode,
+    Stroke, Transform,
+};
+use tracing::info;
+
+use crate::config::SkinConfig;
+use crate::config::WristConfig;
+use crate::skin::d2d::UiDrawCmd;
+use crate::skin::surface::SurfaceReaderCache;
+use crate::skin::{BoxProps, FloatingWindowDef, SkinAnchor, SkinManifest, SkinNode, parse_hex_rgba};
+use crate::vr::overlay::VrPointerEvent;
+use crate::widgets::store::WidgetStateStore;
+
+/// Command emitted by the declarative skin engine when a button is clicked in VR.
+#[derive(Debug, Clone)]
+pub enum SkinUiCommand {
+    TriggerAction(String),
+    WidgetEvent {
+        widget_id: String,
+        event: String,
+        target: String,
+        value: Option<Value>,
+    },
+    SystemCommand(String),
+    OpenWindow(String),
+    CloseWindow(String),
+    ToggleWindow(String),
+    WindowCurve(String),
+    WindowLock(String),
+    ToggleWidgetFloat(String),
+    OpenWidgetFloatNew(String),
+    StateChanged(String),
+    ThemeChanged(String),
+    WristGrabbed(WristConfig),
+}
+
+#[derive(Debug, Clone)]
+struct HitRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    command: String,
+}
+
+#[derive(Debug, Clone)]
+struct SurfaceHitRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    widget_id: String,
+    target: String,
+}
+
+#[derive(Debug, Clone)]
+struct SliderHitRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    min: f32,
+    max: f32,
+    on_change: String,
+}
+
+/// Pure-Rust Flexbox skin renderer with 90Hz fade/height/hover animations.
+pub struct NativeSkinRenderer {
+    manifest: SkinManifest,
+    active_state: String,
+    active_modal: Option<String>,
+    modal_fade: f32,
+    theme_order: Vec<String>,
+    active_theme: String,
+    active_settings_category: String,
+    settings_dropdown: Option<(String, String, Vec<String>, String)>,
+    settings_dropdown_candidates: Vec<(String, String, Vec<String>, String)>,
+    list_scroll: usize,
+    grid_page: usize,
+    widget_embeds: HashMap<(String, String), SkinNode>,
+    theme_dir: Option<std::path::PathBuf>,
+    hovered_commands: [Option<String>; 2],
+    hover_progress: HashMap<String, f32>,
+    pending_flick: Option<(String, f32, f32, f32, f32)>,
+    pending_swipe: Option<(f32, f32, f32, f32, std::time::Instant, bool, Option<String>)>,
+    state_slide: (f32, f32),
+    board_edit_mode: bool,
+    board_pick_cell: Option<(usize, usize)>,
+    board_geom: Option<(f32, f32, f32, f32, usize, usize, f32)>,
+    board_dragging: Option<(usize, f32, f32, f32, f32, std::time::Instant, bool)>,
+    slider_rects: Vec<SliderHitRect>,
+    active_slider: Option<SliderHitRect>,
+    node_dropdown: Option<(f32, f32, f32, String, String, Vec<String>, String)>,
+    node_dropdown_candidates: Vec<(f32, f32, f32, String, String, Vec<String>, String)>,
+    state_fade: f32,
+    animated_height: f32,
+    target_height: f32,
+    hit_rects: Vec<HitRect>,
+    surface_rects: Vec<SurfaceHitRect>,
+    surface_names: Vec<String>,
+    surfaces: SurfaceReaderCache,
+    pixmap: Pixmap,
+    last_store_version: u64,
+    watched_namespaces: Vec<String>,
+    last_surface_render: std::time::Instant,
+    gpu_mode: bool,
+    draw_cmds: Vec<UiDrawCmd>,
+    dirty: bool,
+    font_ui: FontVec,
+    font_mono: FontVec,
+}
+
+impl NativeSkinRenderer {
+    pub fn new(manifest: SkinManifest, skin_config: &SkinConfig) -> Result<Self> {
+        let width = manifest.canvas.width.max(128);
+        let height = manifest.canvas.height.max(128);
+        let pixmap = Pixmap::new(width, height).context("failed to allocate skin pixmap")?;
+        let (font_ui, font_mono) = load_system_fonts()?;
+
+        let mut theme_order: Vec<String> = manifest.themes.keys().cloned().collect();
+        theme_order.sort();
+        if theme_order.is_empty() {
+            theme_order.push("cyan".to_string());
+        }
+
+        let active_theme = if manifest.themes.contains_key(&skin_config.theme) {
+            skin_config.theme.clone()
+        } else if manifest.themes.contains_key(&manifest.default_theme) {
+            manifest.default_theme.clone()
+        } else {
+            theme_order[0].clone()
+        };
+
+        let active_state = if manifest.states.contains_key(&skin_config.default_state) {
+            skin_config.default_state.clone()
+        } else if manifest.states.contains_key(&manifest.default_state) {
+            manifest.default_state.clone()
+        } else {
+            manifest
+                .states
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "compact".to_string())
+        };
+
+        let watched_namespaces = collect_manifest_namespaces(&manifest);
+        Ok(Self {
+            manifest,
+            active_state,
+            active_modal: None,
+            modal_fade: 0.0,
+            theme_order,
+            active_theme,
+            active_settings_category: "GENERAL".to_string(),
+            settings_dropdown: None,
+            settings_dropdown_candidates: Vec::new(),
+            list_scroll: 0,
+            grid_page: 0,
+            widget_embeds: HashMap::new(),
+            theme_dir: None,
+            hovered_commands: [None, None],
+            hover_progress: HashMap::new(),
+            pending_flick: None,
+            pending_swipe: None,
+            state_slide: (0.0, 0.0),
+            board_edit_mode: false,
+            board_pick_cell: None,
+            board_geom: None,
+            board_dragging: None,
+            slider_rects: Vec::new(),
+            active_slider: None,
+            node_dropdown: None,
+            node_dropdown_candidates: Vec::new(),
+            state_fade: 1.0,
+            animated_height: 0.0,
+            target_height: 0.0,
+            hit_rects: Vec::new(),
+            surface_rects: Vec::new(),
+            surface_names: Vec::new(),
+            surfaces: SurfaceReaderCache::default(),
+            pixmap,
+            last_store_version: u64::MAX,
+            watched_namespaces,
+            last_surface_render: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            gpu_mode: false,
+            draw_cmds: Vec::new(),
+            dirty: true,
+            font_ui,
+            font_mono,
+        })
+    }
+
+    /// Create a renderer for an independent 3D floating window declared under `manifest.windows.<id>`.
+    pub fn for_floating_window(
+        parent_manifest: &SkinManifest,
+        win_def: &FloatingWindowDef,
+        active_theme: &str,
+    ) -> Result<Self> {
+        let mut sub_manifest = parent_manifest.clone();
+        sub_manifest.canvas = win_def.canvas.clone();
+        sub_manifest.root = win_def.root.clone();
+        sub_manifest.swipe = win_def.swipe.clone();
+        sub_manifest.state_sizes = win_def.state_sizes.clone();
+        if !win_def.states.is_empty() {
+            sub_manifest.states = win_def.states.clone();
+            if let Some(ds) = &win_def.default_state {
+                sub_manifest.default_state = ds.clone();
+            } else if let Some(first) = win_def.states.keys().next() {
+                sub_manifest.default_state = first.clone();
+            }
+        }
+        let cfg = SkinConfig {
+            active: sub_manifest.id.clone(),
+            theme: active_theme.to_string(),
+            default_state: sub_manifest.default_state.clone(),
+            hot_reload: false,
+        };
+        let mut r = Self::new(sub_manifest, &cfg)?;
+        r.state_fade = 0.0;
+        Ok(r)
+    }
+
+    pub fn manifest(&self) -> &SkinManifest {
+        &self.manifest
+    }
+
+    /// Resize the renderer's offscreen canvas (used when switching between states with different `state_sizes`).
+    pub fn resize_canvas(&mut self, w: u32, h: u32) {
+        let nw = w.max(64);
+        let nh = h.max(64);
+        if self.pixmap.width() == nw && self.pixmap.height() == nh {
+            return;
+        }
+        if let Some(new_pm) = Pixmap::new(nw, nh) {
+            self.pixmap = new_pm;
+            self.manifest.canvas.width = nw;
+            self.manifest.canvas.height = nh;
+            self.animated_height = nh as f32;
+            self.target_height = nh as f32;
+            self.dirty = true;
+        }
+    }
+
+    pub fn active_theme(&self) -> &str {
+        &self.active_theme
+    }
+
+    pub fn set_theme(&mut self, theme: &str) {
+        if self.manifest.themes.contains_key(theme) && self.active_theme != theme {
+            self.active_theme = theme.to_string();
+            self.dirty = true;
+        }
+    }
+
+    pub fn anchor(&self) -> SkinAnchor {
+        self.manifest.anchor
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn set_widget_embeds(&mut self, embeds: HashMap<(String, String), SkinNode>) {
+        self.widget_embeds = embeds;
+        self.dirty = true;
+    }
+
+    pub fn widget_embeds(&self) -> &HashMap<(String, String), SkinNode> {
+        &self.widget_embeds
+    }
+
+    pub fn set_theme_dir(&mut self, dir: std::path::PathBuf) {
+        self.theme_dir = Some(dir);
+        self.dirty = true;
+    }
+
+    pub fn theme_dir(&self) -> Option<&std::path::PathBuf> {
+        self.theme_dir.as_ref()
+    }
+
+    pub fn reload_manifest(&mut self, manifest: SkinManifest) {
+        let mut theme_order: Vec<String> = manifest.themes.keys().cloned().collect();
+        theme_order.sort();
+        if !theme_order.is_empty() {
+            self.theme_order = theme_order;
+            if !manifest.themes.contains_key(&self.active_theme) {
+                self.active_theme = self.theme_order[0].clone();
+            }
+        }
+        if !manifest.states.contains_key(&self.active_state) {
+            self.active_state = manifest.default_state.clone();
+        }
+        let w = manifest.canvas.width.max(128);
+        let h = manifest.canvas.height.max(128);
+        if w != self.pixmap.width() || h != self.pixmap.height() {
+            if let Some(pm) = Pixmap::new(w, h) {
+                self.pixmap = pm;
+            }
+        }
+        self.manifest = manifest;
+        self.state_fade = 0.0;
+        self.dirty = true;
+        info!(skin = %self.manifest.id, "hot-reloaded Flexbox skin.json");
+    }
+
+    /// Advance 90Hz fade-in, height easing, and per-button hover animations.
+    pub fn tick_animations(&mut self, dt_secs: f32) {
+        let trans_secs = (self.manifest.animation.transition_ms as f32 / 1000.0).max(0.0);
+        if self.state_fade < 1.0 {
+            if trans_secs <= 0.001 {
+                self.state_fade = 1.0;
+            } else {
+                self.state_fade = (self.state_fade + dt_secs / trans_secs).min(1.0);
+            }
+            self.dirty = true;
+        }
+        if self.state_slide.0.abs() > 0.5 || self.state_slide.1.abs() > 0.5 {
+            if trans_secs <= 0.001 {
+                self.state_slide = (0.0, 0.0);
+            } else {
+                let k = (1.0 - (-dt_secs * 16.0).exp()).clamp(0.0, 1.0);
+                self.state_slide.0 *= 1.0 - k;
+                self.state_slide.1 *= 1.0 - k;
+                if self.state_slide.0.abs() <= 0.6 {
+                    self.state_slide.0 = 0.0;
+                }
+                if self.state_slide.1.abs() <= 0.6 {
+                    self.state_slide.1 = 0.0;
+                }
+            }
+            self.dirty = true;
+        }
+
+        if self.active_modal.is_some() && self.modal_fade < 1.0 {
+            if trans_secs <= 0.001 {
+                self.modal_fade = 1.0;
+            } else {
+                self.modal_fade = (self.modal_fade + dt_secs / trans_secs).min(1.0);
+            }
+            self.dirty = true;
+        }
+
+        if self.target_height > 0.0 && (self.animated_height - self.target_height).abs() > 0.5 {
+            if self.animated_height <= 1.0 || trans_secs <= 0.001 {
+                self.animated_height = self.target_height;
+            } else {
+                let alpha = (dt_secs / (trans_secs * 0.45)).clamp(0.0, 1.0);
+                self.animated_height += (self.target_height - self.animated_height) * alpha;
+                if (self.animated_height - self.target_height).abs() <= 0.8 {
+                    self.animated_height = self.target_height;
+                }
+            }
+            self.dirty = true;
+        }
+
+        let hover_secs = (self.manifest.animation.hover_ms as f32 / 1000.0).max(0.0);
+        let hovered_keys = self.hovered_commands.clone();
+        for hk in hovered_keys.iter().flatten() {
+            self.hover_progress.entry(hk.clone()).or_insert(0.0);
+        }
+
+        let mut any_hover_moving = false;
+        self.hover_progress.retain(|k, v| {
+            let is_hovered = hovered_keys
+                .iter()
+                .any(|hk| hk.as_deref() == Some(k.as_str()));
+            let target = if is_hovered { 1.0 } else { 0.0 };
+            if (*v - target).abs() > 0.005 {
+                if hover_secs <= 0.001 {
+                    *v = target;
+                } else {
+                    let step = dt_secs / hover_secs;
+                    if target > *v {
+                        *v = (*v + step).min(1.0);
+                    } else {
+                        *v = (*v - step).max(0.0);
+                    }
+                }
+                any_hover_moving = true;
+            }
+            *v > 0.001 || target > 0.0
+        });
+
+        if any_hover_moving {
+            self.dirty = true;
+        }
+    }
+
+    pub fn handle_pointer(&mut self, ev: VrPointerEvent) -> Option<SkinUiCommand> {
+        match ev {
+            VrPointerEvent::Move { hand, x, y } => {
+                if let Some(ref sl) = self.active_slider.clone() {
+                    let t = ((x - sl.x) / sl.w.max(1.0)).clamp(0.0, 1.0);
+                    let val = sl.min + (sl.max - sl.min) * t;
+                    let cmd = sl.on_change.replace("{value}", &format!("{val:.1}"));
+                    self.dirty = true;
+                    return self.execute_command(&cmd);
+                }
+                if let Some((idx, sx, sy, _, _, pressed_at, active)) = self.board_dragging {
+                    let dist = (x - sx).hypot(y - sy);
+                    let held_ms = pressed_at.elapsed().as_millis();
+                    let now_active = active || (held_ms >= 180 && dist >= 18.0) || dist >= 32.0;
+                    self.board_dragging = Some((idx, sx, sy, x, y, pressed_at, now_active));
+                    if now_active {
+                        self.dirty = true;
+                    }
+                }
+                if let Some((_, _, _, ref mut cx, ref mut cy)) = self.pending_flick {
+                    *cx = x;
+                    *cy = y;
+                    self.dirty = true;
+                }
+                if let Some((sx, sy, ref mut cx, ref mut cy, pressed_at, ref mut dragging, _)) =
+                    self.pending_swipe
+                {
+                    *cx = x;
+                    *cy = y;
+                    let dist = (x - sx).hypot(y - sy);
+                    let held_ms = pressed_at.elapsed().as_millis();
+                    let thresh = self
+                        .manifest
+                        .swipe
+                        .as_ref()
+                        .map(|s| s.threshold_px.max(24.0))
+                        .unwrap_or(56.0);
+                    if !*dragging && ((held_ms >= 150 && dist >= 28.0) || dist >= thresh) {
+                        *dragging = true;
+                    }
+                    if *dragging {
+                        self.dirty = true;
+                    }
+                }
+                let h = (hand as usize).min(1);
+                let next_hover = self.hit_test(x, y).map(|r| r.command.clone());
+                if next_hover != self.hovered_commands[h] {
+                    self.hovered_commands[h] = next_hover.clone();
+                    self.dirty = true;
+                    if let Some(cmd) = next_hover {
+                        if let Some(tgt) = cmd
+                            .strip_prefix("widget:keyboard:")
+                            .or_else(|| cmd.strip_prefix("flick:keyboard:"))
+                        {
+                            return Some(SkinUiCommand::WidgetEvent {
+                                widget_id: "keyboard".to_string(),
+                                event: "hover".to_string(),
+                                target: tgt.to_string(),
+                                value: None,
+                            });
+                        }
+                    }
+                }
+                None
+            }
+            VrPointerEvent::Leave { hand } => {
+                let h = (hand as usize).min(1);
+                if self.hovered_commands[h].take().is_some() {
+                    self.dirty = true;
+                }
+                None
+            }
+            VrPointerEvent::ButtonDown { x, y, .. } => {
+                if let Some(sr) = self
+                    .surface_rects
+                    .iter()
+                    .rev()
+                    .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+                {
+                    let u = ((x - sr.x) / sr.w.max(1.0)).clamp(0.0, 1.0);
+                    let v = ((y - sr.y) / sr.h.max(1.0)).clamp(0.0, 1.0);
+                    return Some(SkinUiCommand::WidgetEvent {
+                        widget_id: sr.widget_id.clone(),
+                        event: "surface_click".to_string(),
+                        target: sr.target.clone(),
+                        value: Some(serde_json::json!({ "u": u, "v": v })),
+                    });
+                }
+                if let Some(sl) = self
+                    .slider_rects
+                    .iter()
+                    .rev()
+                    .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+                    .cloned()
+                {
+                    let t = ((x - sl.x) / sl.w.max(1.0)).clamp(0.0, 1.0);
+                    let val = sl.min + (sl.max - sl.min) * t;
+                    let cmd = sl.on_change.replace("{value}", &format!("{val:.1}"));
+                    self.active_slider = Some(sl);
+                    self.dirty = true;
+                    return self.execute_command(&cmd);
+                }
+                let hit_cmd = self.hit_test(x, y).map(|r| r.command.clone());
+                if let Some(ref cmd_str) = hit_cmd {
+                    if let Some(idx_str) = cmd_str.strip_prefix("board_drag:") {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            self.board_dragging = Some((idx, x, y, x, y, std::time::Instant::now(), false));
+                            return None;
+                        }
+                    }
+                    if cmd_str.starts_with("flick:") {
+                        self.pending_flick = Some((cmd_str.clone(), x, y, x, y));
+                        self.dirty = true;
+                        return None;
+                    }
+                }
+                let swipe_active = !self.board_edit_mode
+                    && self.node_dropdown.is_none()
+                    && self
+                        .manifest
+                        .swipe
+                        .as_ref()
+                        .map(|s| {
+                            s.order.len() > 1
+                                || s.left.is_some()
+                                || s.right.is_some()
+                                || s.up.is_some()
+                                || s.down.is_some()
+                        })
+                        .unwrap_or(false);
+                if swipe_active {
+                    self.pending_swipe = Some((x, y, x, y, std::time::Instant::now(), false, hit_cmd));
+                    return None;
+                }
+                let cmd_str = hit_cmd?;
+                self.execute_command(&cmd_str)
+            }
+            VrPointerEvent::ButtonRepeat { x, y } => {
+                // Never repeat while a flick gesture, slider drag, or board drag is active!
+                if self.pending_flick.is_some()
+                    || self.board_dragging.is_some()
+                    || self.active_slider.is_some()
+                {
+                    return None;
+                }
+                let cmd_str = self.hit_test(x, y)?.command.clone();
+                if cmd_str.starts_with("flick:")
+                    || cmd_str.starts_with("set_state:")
+                    || cmd_str.starts_with("close_window:")
+                    || cmd_str.starts_with("toggle_")
+                {
+                    return None;
+                }
+                self.execute_command(&cmd_str)
+            }
+            VrPointerEvent::ButtonUp { x, y, .. } => {
+                if self.active_slider.take().is_some() {
+                    self.dirty = true;
+                    return None;
+                }
+                if let Some((idx, _, _, _, _, _, active)) = self.board_dragging.take() {
+                    self.dirty = true;
+                    if active {
+                        if let Some((gx, gy, cw, ch, cols, rows, gap)) = self.board_geom {
+                            let c = (((x - gx) / (cw + gap)).floor() as isize)
+                                .clamp(0, cols.saturating_sub(1) as isize) as usize;
+                            let r = (((y - gy) / (ch + gap)).floor() as isize)
+                                .clamp(0, rows.saturating_sub(1) as isize) as usize;
+                            return Some(SkinUiCommand::SystemCommand(format!(
+                                "board_move:{idx}:{c}:{r}"
+                            )));
+                        }
+                    }
+                    return None;
+                }
+                if let Some((cmd_str, sx, sy, _, _)) = self.pending_flick.take() {
+                    self.dirty = true;
+                    let rest = cmd_str.strip_prefix("flick:")?;
+                    let mut parts = rest.splitn(2, ':');
+                    let (widget_id, target) = (parts.next()?, parts.next()?);
+                    let dir = flick_direction(x - sx, y - sy);
+                    return Some(SkinUiCommand::WidgetEvent {
+                        widget_id: widget_id.to_string(),
+                        event: "flick".to_string(),
+                        target: target.to_string(),
+                        value: Some(serde_json::json!({ "dir": dir })),
+                    });
+                }
+                if let Some((sx, sy, _, _, _, dragging, deferred_cmd)) = self.pending_swipe.take() {
+                    self.dirty = true;
+                    let dx = x - sx;
+                    let dy = y - sy;
+                    if dragging {
+                        if let Some(sw) = self.manifest.swipe.clone() {
+                        let thresh = sw.threshold_px.max(24.0);
+                        let sw_style = self.manifest.animation.swipe_transition.as_str();
+                        let use_slide = sw_style == "slide" || sw_style == "slide_fade";
+                        let use_fade = sw_style == "fade" || sw_style == "slide_fade";
+                        let slide_dist = self.manifest.animation.swipe_distance_px.max(0.0);
+                        // Vertical swipe (Up / Down)
+                        if dy.abs() >= thresh && dy.abs() > dx.abs() * 1.1 {
+                            let target_opt = if dy < 0.0 { sw.up } else { sw.down };
+                            if let Some(target_cmd) = target_opt {
+                                if use_slide {
+                                    let vy = (slide_dist * 0.65).max(32.0);
+                                    self.state_slide = if dy < 0.0 { (0.0, vy) } else { (0.0, -vy) };
+                                }
+                                if self.manifest.states.contains_key(&target_cmd) {
+                                    let res = self.execute_command(&format!("set_state:{target_cmd}"));
+                                    if !use_fade {
+                                        self.state_fade = 1.0;
+                                    }
+                                    return res;
+                                }
+                                return self.execute_command(&target_cmd);
+                            }
+                        }
+                        // Horizontal swipe (Left / Right)
+                        if dx.abs() >= thresh && dx.abs() > dy.abs() * 1.1 {
+                            let explicit = if dx < 0.0 { sw.left } else { sw.right };
+                            if let Some(target_cmd) = explicit {
+                                if use_slide {
+                                    self.state_slide = if dx < 0.0 { (slide_dist, 0.0) } else { (-slide_dist, 0.0) };
+                                }
+                                if self.manifest.states.contains_key(&target_cmd) {
+                                    let res = self.execute_command(&format!("set_state:{target_cmd}"));
+                                    if !use_fade {
+                                        self.state_fade = 1.0;
+                                    }
+                                    return res;
+                                }
+                                return self.execute_command(&target_cmd);
+                            }
+                            if sw.order.len() > 1 {
+                                let cur_idx = sw
+                                    .order
+                                    .iter()
+                                    .position(|s| s == &self.active_state)
+                                    .unwrap_or(0);
+                                let next_idx = if dx < 0.0 {
+                                    if cur_idx + 1 < sw.order.len() {
+                                        Some(cur_idx + 1)
+                                    } else if sw.wrap {
+                                        Some(0)
+                                    } else {
+                                        None
+                                    }
+                                } else if cur_idx > 0 {
+                                    Some(cur_idx - 1)
+                                } else if sw.wrap {
+                                    Some(sw.order.len() - 1)
+                                } else {
+                                    None
+                                };
+                                if let Some(ni) = next_idx {
+                                    let target_state = sw.order[ni].clone();
+                                    if self.manifest.states.contains_key(&target_state)
+                                        && self.active_state != target_state
+                                    {
+                                        self.active_state = target_state;
+                                        self.state_fade = if use_fade { 0.0 } else { 1.0 };
+                                        self.state_slide = if use_slide {
+                                            if dx < 0.0 { (slide_dist, 0.0) } else { (-slide_dist, 0.0) }
+                                        } else {
+                                            (0.0, 0.0)
+                                        };
+                                        self.list_scroll = 0;
+                                        self.hovered_commands = [None, None];
+                                        self.dirty = true;
+                                        return Some(SkinUiCommand::StateChanged(
+                                            self.active_state.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                            return None;
+                        }
+                    }
+                    }
+                    if let Some(cmd_str) = deferred_cmd {
+                        return self.execute_command(&cmd_str);
+                    }
+                }
+                None
+            }
+            VrPointerEvent::Scroll { x, y, dy } => {
+                if let Some(sr) = self
+                    .surface_rects
+                    .iter()
+                    .rev()
+                    .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+                {
+                    let u = ((x - sr.x) / sr.w.max(1.0)).clamp(0.0, 1.0);
+                    let v = ((y - sr.y) / sr.h.max(1.0)).clamp(0.0, 1.0);
+                    return Some(SkinUiCommand::WidgetEvent {
+                        widget_id: sr.widget_id.clone(),
+                        event: "surface_scroll".to_string(),
+                        target: sr.target.clone(),
+                        value: Some(serde_json::json!({ "u": u, "v": v, "dy": dy })),
+                    });
+                }
+                if dy < -0.15 {
+                    self.list_scroll = self.list_scroll.saturating_add(1);
+                    self.dirty = true;
+                } else if dy > 0.15 && self.list_scroll > 0 {
+                    self.list_scroll -= 1;
+                    self.dirty = true;
+                }
+                None
+            }
+        }
+    }
+
+    fn execute_command(&mut self, cmd: &str) -> Option<SkinUiCommand> {
+        if cmd == "cycle_theme" {
+            let idx = self
+                .theme_order
+                .iter()
+                .position(|t| t == &self.active_theme)
+                .unwrap_or(0);
+            self.active_theme = self.theme_order[(idx + 1) % self.theme_order.len()].clone();
+            self.dirty = true;
+            return Some(SkinUiCommand::ThemeChanged(self.active_theme.clone()));
+        }
+
+        if cmd == "list_scroll:up" {
+            self.list_scroll = self.list_scroll.saturating_sub(3);
+            self.dirty = true;
+            return None;
+        }
+        if cmd == "list_scroll:down" {
+            self.list_scroll = self.list_scroll.saturating_add(3);
+            self.dirty = true;
+            return None;
+        }
+
+        // Support optional `;set_state:<name>` suffix (e.g. dropdown item click that also closes picker).
+        let (cmd, post_state) = match cmd.split_once(";set_state:") {
+            Some((main_cmd, st)) => (main_cmd, Some(st)),
+            None => (cmd, None),
+        };
+        if let Some(target_state) = post_state {
+            if self.manifest.states.contains_key(target_state) && self.active_state != target_state {
+                self.active_state = target_state.to_string();
+                self.state_fade = 0.0;
+                self.list_scroll = 0;
+                self.hovered_commands = [None, None];
+                self.dirty = true;
+            }
+        }
+
+        if let Some(target_state) = cmd.strip_prefix("set_state:") {
+            if self.manifest.states.contains_key(target_state) && self.active_state != target_state {
+                self.active_state = target_state.to_string();
+                self.state_fade = 0.0;
+                self.hovered_commands = [None, None];
+                self.dirty = true;
+                return Some(SkinUiCommand::StateChanged(self.active_state.clone()));
+            }
+            return None;
+        }
+
+        if let Some(action_id) = cmd.strip_prefix("action:") {
+            self.dirty = true;
+            return Some(SkinUiCommand::TriggerAction(action_id.to_string()));
+        }
+
+        if let Some(rest) = cmd.strip_prefix("widget:") {
+            let mut parts = rest.splitn(3, ':');
+            if let (Some(widget_id), Some(target)) = (parts.next(), parts.next()) {
+                let event = parts.next().unwrap_or("click");
+                return Some(SkinUiCommand::WidgetEvent {
+                    widget_id: widget_id.to_string(),
+                    event: event.to_string(),
+                    target: target.to_string(),
+                    value: None,
+                });
+            }
+        }
+
+        if let Some(win_id) = cmd.strip_prefix("open_window:") {
+            return Some(SkinUiCommand::OpenWindow(win_id.to_string()));
+        }
+        if let Some(win_id) = cmd.strip_prefix("close_window:") {
+            return Some(SkinUiCommand::CloseWindow(win_id.to_string()));
+        }
+        if let Some(win_id) = cmd.strip_prefix("window_curve:") {
+            return Some(SkinUiCommand::WindowCurve(win_id.to_string()));
+        }
+        if let Some(win_id) = cmd.strip_prefix("window_lock:") {
+            return Some(SkinUiCommand::WindowLock(win_id.to_string()));
+        }
+        if let Some(win_id) = cmd.strip_prefix("toggle_window:") {
+            return Some(SkinUiCommand::ToggleWindow(win_id.to_string()));
+        }
+        if let Some(widget_id) = cmd.strip_prefix("toggle_widget_float:") {
+            return Some(SkinUiCommand::ToggleWidgetFloat(widget_id.to_string()));
+        }
+        if let Some(widget_id) = cmd.strip_prefix("open_widget_float_new:") {
+            return Some(SkinUiCommand::OpenWidgetFloatNew(widget_id.to_string()));
+        }
+
+        if cmd == "close_modal" {
+            if self.active_modal.take().is_some() {
+                self.modal_fade = 0.0;
+                self.hovered_commands = [None, None];
+                self.dirty = true;
+            }
+            return None;
+        }
+        if let Some(modal_id) = cmd.strip_prefix("open_modal:") {
+            if self.manifest.modals.contains_key(modal_id) {
+                self.active_modal = Some(modal_id.to_string());
+                self.modal_fade = 0.0;
+                self.hovered_commands = [None, None];
+                self.dirty = true;
+            }
+            return None;
+        }
+        if let Some(modal_id) = cmd.strip_prefix("toggle_modal:") {
+            if self.active_modal.as_deref() == Some(modal_id) {
+                self.active_modal = None;
+                self.modal_fade = 0.0;
+            } else if self.manifest.modals.contains_key(modal_id) {
+                self.active_modal = Some(modal_id.to_string());
+                self.modal_fade = 0.0;
+            }
+            self.hovered_commands = [None, None];
+            self.dirty = true;
+            return None;
+        }
+
+        if cmd == "node_dropdown_close" {
+            self.node_dropdown = None;
+            self.dirty = true;
+            return None;
+        }
+        if let Some(idx_s) = cmd.strip_prefix("node_dropdown_open:") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                if let Some(entry) = self.node_dropdown_candidates.get(idx).cloned() {
+                    self.node_dropdown = Some(entry);
+                    self.dirty = true;
+                }
+            }
+            return None;
+        }
+        if let Some(idx_s) = cmd.strip_prefix("node_dropdown_pick:") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                if let Some((_, _, _, _, _, opts, on_select)) = self.node_dropdown.take() {
+                    self.dirty = true;
+                    if let Some(opt) = opts.get(idx) {
+                        let resolved = on_select
+                            .replace("{value}", opt)
+                            .replace("{index}", &idx.to_string());
+                        return self.execute_command(&resolved);
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(cat) = cmd.strip_prefix("set_settings_cat:") {
+            self.active_settings_category = cat.to_string();
+            self.settings_dropdown = None;
+            self.list_scroll = 0;
+            self.dirty = true;
+            return None;
+        }
+        if let Some(idx_s) = cmd.strip_prefix("settings_dropdown_open:") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                if let Some(entry) = self.settings_dropdown_candidates.get(idx).cloned() {
+                    self.settings_dropdown = Some(entry);
+                    self.list_scroll = 0;
+                    self.dirty = true;
+                }
+            }
+            return None;
+        }
+        if cmd == "settings_dropdown_close" {
+            self.settings_dropdown = None;
+            self.list_scroll = 0;
+            self.dirty = true;
+            return None;
+        }
+        if let Some(idx_s) = cmd.strip_prefix("settings_dropdown_pick:") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                if let Some((_, _, opts, prefix)) = self.settings_dropdown.take() {
+                    self.list_scroll = 0;
+                    self.dirty = true;
+                    if let Some(opt) = opts.get(idx) {
+                        let full_cmd = format!("{prefix}{opt}");
+                        if let Some(sys) = full_cmd.strip_prefix("sys:") {
+                            return Some(SkinUiCommand::SystemCommand(sys.to_string()));
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if cmd == "toggle_board_edit" {
+            self.board_edit_mode = !self.board_edit_mode;
+            self.board_dragging = None;
+            self.board_pick_cell = None;
+            self.dirty = true;
+            return None;
+        }
+        if cmd == "board_pick_cancel" {
+            self.board_pick_cell = None;
+            self.dirty = true;
+            return None;
+        }
+        if let Some(rest) = cmd.strip_prefix("board_pick:") {
+            if let Some((c_s, r_s)) = rest.split_once(':') {
+                if let (Ok(c), Ok(r)) = (c_s.parse::<usize>(), r_s.parse::<usize>()) {
+                    self.board_pick_cell = Some((c, r));
+                    self.dirty = true;
+                }
+            }
+            return None;
+        }
+        if let Some(rest) = cmd.strip_prefix("board_choose:") {
+            self.board_pick_cell = None;
+            self.dirty = true;
+            return Some(SkinUiCommand::SystemCommand(format!("board_place:{rest}")));
+        }
+        if let Some(page_str) = cmd.strip_prefix("set_grid_page:") {
+            if let Ok(p) = page_str.parse::<usize>() {
+                self.grid_page = p;
+                self.dirty = true;
+            }
+            return None;
+        }
+
+        if let Some(sys_cmd) = cmd.strip_prefix("sys:") {
+            self.dirty = true;
+            return Some(SkinUiCommand::SystemCommand(sys_cmd.to_string()));
+        }
+
+        None
+    }
+
+    pub fn needs_render(&mut self, store: &WidgetStateStore) -> bool {
+        if self.dirty
+            || store.version_for_namespaces(&self.watched_namespaces) != self.last_store_version
+        {
+            return true;
+        }
+        if !self.surface_names.is_empty()
+            && self.last_surface_render.elapsed() >= std::time::Duration::from_millis(33)
+            && self.surfaces.has_updates(&self.surface_names)
+        {
+            self.last_surface_render = std::time::Instant::now();
+            return true;
+        }
+        false
+    }
+
+    /// Compute Flexbox layout via `taffy` and emit lightweight GPU drawing commands (`UiDrawCmd`)
+    /// without touching the CPU pixmap (0-byte CPU rasterization).
+    pub fn render_gpu_commands(
+        &mut self,
+        store: &WidgetStateStore,
+    ) -> (u32, u32, &[UiDrawCmd], u32) {
+        self.gpu_mode = true;
+        self.draw_cmds.clear();
+        let (w, h, _, out_h) = self.render(store);
+        self.gpu_mode = false;
+        (w, h, &self.draw_cmds, out_h)
+    }
+
+    /// Compute Flexbox layout via `taffy`, render into premultiplied RGBA8, and return
+    /// `(canvas_width, canvas_height, pixels, animated_content_height)`.
+    pub fn render(&mut self, store: &WidgetStateStore) -> (u32, u32, &[u8], u32) {
+        self.dirty = false;
+        self.last_store_version = store.version_for_namespaces(&self.watched_namespaces);
+        self.hit_rects.clear();
+        self.surface_rects.clear();
+        self.surface_names.clear();
+        self.slider_rects.clear();
+        self.node_dropdown_candidates.clear();
+
+        // Dynamically resize canvas & surface height to match live external surface resolution 1:1
+        // (capped at 1920x1080 so 90Hz pointer tracking stays completely lag-free).
+        if let Some(shm) = find_first_surface_shm(&self.manifest.root) {
+            if let Some((fw, fh)) = self.surfaces.peek_dimensions(&shm) {
+                let target_w = (fw + 56).clamp(640, 1976);
+                let target_h = (fh + 180).clamp(480, 1260);
+                if self.pixmap.width() != target_w || self.pixmap.height() != target_h {
+                    if let Some(new_pm) = Pixmap::new(target_w, target_h) {
+                        self.pixmap = new_pm;
+                        self.manifest.canvas.width = target_w;
+                        self.manifest.canvas.height = target_h;
+                        set_surface_height(&mut self.manifest.root, &shm, (fh + 8) as f32);
+                        self.animated_height = target_h as f32;
+                    }
+                }
+            }
+        }
+
+        if !self.gpu_mode {
+            self.pixmap.fill(Color::TRANSPARENT);
+        }
+
+        let canvas_w = self.pixmap.width() as f32;
+        let canvas_h = self.pixmap.height() as f32;
+        let palette = self.resolve_palette();
+        let root_node = self.manifest.root.clone();
+
+        // 1. Build taffy Flexbox tree.
+        let mut taffy: TaffyTree<()> = TaffyTree::new();
+        let mut plan: Vec<BuiltNode> = Vec::new();
+        let root_idx = self.build_taffy_node(&mut taffy, &mut plan, &root_node, store, false);
+
+        if let Some(root_taffy_id) = root_idx {
+            if let Ok(mut root_style) = taffy.style(root_taffy_id).cloned() {
+                root_style.size.width = length(canvas_w);
+                let _ = taffy.set_style(root_taffy_id, root_style);
+            }
+            let _ = taffy.compute_layout(
+                root_taffy_id,
+                Size {
+                    width: AvailableSpace::Definite(canvas_w),
+                    height: AvailableSpace::MaxContent,
+                },
+            );
+
+            // 2. Render resolved Flexbox tree recursively.
+            let state_opacity = ease_out_cubic(self.state_fade);
+            let mut max_bottom: f32 = 48.0;
+            self.render_built_node(
+                &taffy,
+                &plan,
+                0,
+                0.0,
+                0.0,
+                1.0,
+                state_opacity,
+                &palette,
+                store,
+                &mut max_bottom,
+            );
+
+            let desired_h = (max_bottom + 10.0).clamp(48.0, canvas_h);
+            self.target_height = desired_h;
+            if self.animated_height <= 1.0 || self.manifest.animation.transition_ms == 0 {
+                self.animated_height = desired_h;
+            }
+
+            // 3. Render in-panel floating modal overlay on top if active.
+            if let Some(modal_id) = self.active_modal.clone() {
+                if let Some(modal_node) = self.manifest.modals.get(&modal_id).cloned() {
+                    let modal_op = ease_out_cubic(self.modal_fade);
+                    let visible_h = self.animated_height.max(desired_h).min(canvas_h);
+
+                    // Dimmed backdrop covering the active panel; clicking outside closes the modal.
+                    self.draw_rounded_card(
+                        0.0,
+                        0.0,
+                        canvas_w,
+                        visible_h,
+                        self.manifest.style.corner_radius,
+                        scale_alpha([6, 10, 18, 128], modal_op),
+                        [0, 0, 0, 0],
+                        0.0,
+                    );
+                    self.hit_rects.clear();
+                    self.hit_rects.push(HitRect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: canvas_w,
+                        h: visible_h,
+                        command: "close_modal".to_string(),
+                    });
+
+                    let mut m_taffy: TaffyTree<()> = TaffyTree::new();
+                    let mut m_plan: Vec<BuiltNode> = Vec::new();
+                    if let Some(m_root) =
+                        self.build_taffy_node(&mut m_taffy, &mut m_plan, &modal_node, store, false)
+                    {
+                        let _ = m_taffy.compute_layout(
+                            m_root,
+                            Size {
+                                width: AvailableSpace::MaxContent,
+                                height: AvailableSpace::MaxContent,
+                            },
+                        );
+                        if let Ok(ml) = m_taffy.layout(m_root) {
+                            let mx = ((canvas_w - ml.size.width) * 0.5).max(16.0);
+                            let my = ((visible_h - ml.size.height) * 0.5).max(12.0);
+                            let mut m_bottom = visible_h;
+                            self.render_built_node(
+                                &m_taffy,
+                                &m_plan,
+                                0,
+                                mx,
+                                my,
+                                modal_op,
+                                1.0,
+                                &palette,
+                                store,
+                                &mut m_bottom,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Draw active standalone `Dropdown` menu popup on top of the canvas.
+        if let Some((dd_x, dd_y, dd_w, dd_label, dd_current, dd_options, _on_select)) =
+            self.node_dropdown.clone()
+        {
+            let vis_h = self.animated_height.max(240.0).min(canvas_h);
+            // Clicking outside closes the dropdown.
+            self.hit_rects.clear();
+            self.hit_rects.push(HitRect {
+                x: 0.0,
+                y: 0.0,
+                w: canvas_w,
+                h: vis_h,
+                command: "node_dropdown_close".to_string(),
+            });
+            let opt_h = 38.0;
+            let opt_gap = 4.0;
+            let max_vis = dd_options.len().min(6);
+            let menu_w = dd_w.max(200.0).min(canvas_w - 24.0);
+            let menu_h = 36.0 + (max_vis as f32) * (opt_h + opt_gap) + 12.0;
+            let mx = dd_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
+            let my = if dd_y + menu_h + 12.0 <= vis_h {
+                dd_y + 4.0
+            } else {
+                (vis_h - menu_h - 12.0).max(12.0)
+            };
+            self.draw_rounded_card(
+                mx,
+                my,
+                menu_w,
+                menu_h,
+                14.0,
+                with_alpha(palette.bg, 246),
+                palette.accent,
+                1.5,
+            );
+            self.draw_text(
+                false,
+                &truncate_str(&dd_label, 22),
+                mx + 14.0,
+                my + 10.0,
+                13.5,
+                palette.muted,
+            );
+            for (oi, opt) in dd_options.iter().take(max_vis).enumerate() {
+                let oy = my + 34.0 + (oi as f32) * (opt_h + opt_gap);
+                let pick_cmd = format!("node_dropdown_pick:{oi}");
+                let ht = self.hover_progress.get(&pick_cmd).copied().unwrap_or(0.0);
+                let is_sel = opt.eq_ignore_ascii_case(&dd_current);
+                let fill = if is_sel {
+                    with_alpha(palette.accent, 80)
+                } else {
+                    lerp_rgba(palette.surface, palette.button_hover_bg, ht)
+                };
+                self.draw_rounded_card(
+                    mx + 8.0,
+                    oy,
+                    menu_w - 16.0,
+                    opt_h,
+                    10.0,
+                    fill,
+                    if is_sel { palette.accent } else { lerp_rgba(palette.border, palette.accent, ht) },
+                    if is_sel { 1.4 } else { 1.0 + 0.3 * ht },
+                );
+                let prefix = if is_sel { "✓ " } else { "  " };
+                self.draw_text(
+                    false,
+                    &truncate_str(&format!("{prefix}{opt}"), 26),
+                    mx + 18.0,
+                    oy + 10.0,
+                    14.0,
+                    palette.text,
+                );
+                self.hit_rects.push(HitRect {
+                    x: mx + 8.0,
+                    y: oy,
+                    w: menu_w - 16.0,
+                    h: opt_h,
+                    command: pick_cmd,
+                });
+            }
+        }
+
+        // Draw live 5-direction Flick Popover HUD while holding/dragging a `flick:` key.
+        if let Some((cmd_str, sx, sy, cx, cy)) = self.pending_flick.clone() {
+            let target = cmd_str
+                .strip_prefix("flick:")
+                .and_then(|r| r.split_once(':'))
+                .map(|(_, t)| t)
+                .unwrap_or("");
+            if let Some(labels) = flick_labels_for_target(target) {
+                let active_dir = flick_direction(cx - sx, cy - sy);
+                let cell_w = 54.0;
+                let cell_h = 44.0;
+                let gap = 6.0;
+                let step_x = cell_w + gap;
+                let step_y = cell_h + gap;
+                let vis_h = self.animated_height.max(step_y * 2.0 + cell_h + 16.0);
+                let center_x = sx.clamp(step_x + cell_w * 0.5 + 8.0, (canvas_w - step_x - cell_w * 0.5 - 8.0).max(step_x + cell_w * 0.5 + 8.0));
+                let center_y = sy.clamp(step_y + cell_h * 0.5 + 8.0, vis_h - step_y - cell_h * 0.5 - 8.0);
+                let offsets: [(&str, f32, f32, usize); 5] = [
+                    ("center", 0.0, 0.0, 0),
+                    ("left", -step_x, 0.0, 1),
+                    ("up", 0.0, -step_y, 2),
+                    ("right", step_x, 0.0, 3),
+                    ("down", 0.0, step_y, 4),
+                ];
+                for (dir_name, ox, oy, li) in offsets {
+                    let is_sel = active_dir == dir_name;
+                    let bx = center_x + ox - cell_w * 0.5;
+                    let by = center_y + oy - cell_h * 0.5;
+                    let fill = if is_sel {
+                        with_alpha(palette.accent, 240)
+                    } else {
+                        with_alpha(palette.bg, 232)
+                    };
+                    let brd = if is_sel { palette.text } else { palette.accent };
+                    self.draw_rounded_card(
+                        bx,
+                        by,
+                        cell_w,
+                        cell_h,
+                        12.0,
+                        fill,
+                        brd,
+                        if is_sel { 2.2 } else { 1.1 },
+                    );
+                    let ch_str = labels[li];
+                    let sz = if is_sel { 22.0 } else { 17.0 };
+                    let tw = measure_text_width(&self.font_ui, ch_str, sz);
+                    self.draw_text(
+                        false,
+                        ch_str,
+                        bx + (cell_w - tw) * 0.5,
+                        by + (cell_h - sz) * 0.44,
+                        sz,
+                        if is_sel { palette.text } else { palette.muted },
+                    );
+                }
+            }
+        }
+
+        let out_h = (self.animated_height.round() as u32).clamp(48, self.pixmap.height());
+        (self.pixmap.width(), self.pixmap.height(), self.pixmap.data(), out_h)
+    }
+
+    fn build_taffy_node(
+        &self,
+        taffy: &mut TaffyTree<()>,
+        plan: &mut Vec<BuiltNode>,
+        node: &SkinNode,
+        store: &WidgetStateStore,
+        in_state_switch: bool,
+    ) -> Option<NodeId> {
+        if let Some(cond) = node_visible_if(node) {
+            if !eval_visible_if(cond, store) {
+                return None;
+            }
+        }
+        let my_idx = plan.len();
+        plan.push(BuiltNode {
+            taffy_id: NodeId::from(0u64),
+            node: node.clone(),
+            children_indices: Vec::new(),
+            in_state_switch,
+        });
+
+        let mut child_taffy_ids = Vec::new();
+        let mut child_plan_indices = Vec::new();
+
+        match node {
+            SkinNode::Row { children, .. } | SkinNode::Col { children, .. } => {
+                for ch in children {
+                    let c_idx = plan.len();
+                    if let Some(cid) = self.build_taffy_node(taffy, plan, ch, store, in_state_switch) {
+                        child_taffy_ids.push(cid);
+                        child_plan_indices.push(c_idx);
+                    }
+                }
+            }
+            SkinNode::StateSwitch { .. } => {
+                if let Some(sub) = self.manifest.states.get(&self.active_state).cloned() {
+                    let c_idx = plan.len();
+                    if let Some(cid) = self.build_taffy_node(taffy, plan, &sub, store, true) {
+                        child_taffy_ids.push(cid);
+                        child_plan_indices.push(c_idx);
+                    }
+                }
+            }
+            SkinNode::WidgetEmbed {
+                widget_id, variant, ..
+            } => {
+                let embed_node = match (widget_id.as_deref(), variant.as_deref()) {
+                    (Some(wid), Some(var)) => self
+                        .widget_embeds
+                        .get(&(wid.to_string(), var.to_string()))
+                        .cloned(),
+                    (Some(wid), None) => self
+                        .widget_embeds
+                        .get(&(wid.to_string(), "default".to_string()))
+                        .cloned()
+                        .or_else(|| {
+                            let mut matching: Vec<&(String, String)> = self
+                                .widget_embeds
+                                .keys()
+                                .filter(|(w, _)| w == wid)
+                                .collect();
+                            matching.sort();
+                            matching
+                                .first()
+                                .and_then(|k| self.widget_embeds.get(*k))
+                                .cloned()
+                        }),
+                    (None, Some(var)) => {
+                        let mut matching: Vec<&(String, String)> = self
+                            .widget_embeds
+                            .keys()
+                            .filter(|(_, v)| v == var)
+                            .collect();
+                        matching.sort();
+                        matching
+                            .first()
+                            .and_then(|k| self.widget_embeds.get(*k))
+                            .cloned()
+                    }
+                    (None, None) => {
+                        let mut keys: Vec<&(String, String)> = self.widget_embeds.keys().collect();
+                        keys.sort();
+                        keys.first().and_then(|k| self.widget_embeds.get(*k)).cloned()
+                    }
+                };
+                if let Some(sub) = embed_node {
+                    let c_idx = plan.len();
+                    if let Some(cid) =
+                        self.build_taffy_node(taffy, plan, &sub, store, in_state_switch)
+                    {
+                        child_taffy_ids.push(cid);
+                        child_plan_indices.push(c_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let style = self.node_to_taffy_style(node, store);
+        let taffy_id = taffy.new_with_children(style, &child_taffy_ids).ok()?;
+        plan[my_idx].taffy_id = taffy_id;
+        plan[my_idx].children_indices = child_plan_indices;
+        Some(taffy_id)
+    }
+
+    fn node_to_taffy_style(&self, node: &SkinNode, store: &WidgetStateStore) -> Style {
+        let mut s = Style::default();
+        match node {
+            SkinNode::Row {
+                box_props,
+                gap,
+                padding,
+                align,
+                justify,
+                ..
+            } => {
+                s.display = Display::Flex;
+                s.flex_direction = FlexDirection::Row;
+                s.gap = Size {
+                    width: length(*gap),
+                    height: length(*gap),
+                };
+                s.padding = Rect::length(*padding);
+                apply_box_props(&mut s, box_props);
+                apply_align_justify(&mut s, align.as_deref(), justify.as_deref());
+            }
+            SkinNode::Col {
+                box_props,
+                gap,
+                padding,
+                align,
+                justify,
+                ..
+            } => {
+                s.display = Display::Flex;
+                s.flex_direction = FlexDirection::Column;
+                s.gap = Size {
+                    width: length(*gap),
+                    height: length(*gap),
+                };
+                s.padding = Rect::length(*padding);
+                apply_box_props(&mut s, box_props);
+                apply_align_justify(&mut s, align.as_deref(), justify.as_deref());
+            }
+            SkinNode::StateSwitch { box_props } => {
+                s.display = Display::Flex;
+                s.flex_direction = FlexDirection::Column;
+                apply_box_props(&mut s, box_props);
+            }
+            SkinNode::Spacer { flex } => {
+                s.flex_grow = *flex;
+            }
+            SkinNode::Text {
+                box_props,
+                text,
+                size,
+                font,
+                ..
+            } => {
+                let expanded = store.render_template(text);
+                let f = if font.as_deref() == Some("mono") {
+                    &self.font_mono
+                } else {
+                    &self.font_ui
+                };
+                let tw = measure_text_width(f, &expanded, *size).ceil() + 2.0;
+                let th = (*size * 1.25).ceil();
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or_else(|| length(tw)),
+                    height: box_props.h.map(length).unwrap_or_else(|| length(th)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Bar { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(8.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Button { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(56.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Icon {
+                box_props, size, ..
+            } => {
+                s.size = Size {
+                    width: length(box_props.w.unwrap_or(*size)),
+                    height: length(box_props.h.unwrap_or(*size)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Image { box_props, .. } => {
+                s.size = Size {
+                    width: length(box_props.w.unwrap_or(64.0)),
+                    height: length(box_props.h.unwrap_or(64.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Ring { box_props, .. } => {
+                s.size = Size {
+                    width: length(box_props.w.unwrap_or(96.0)),
+                    height: length(box_props.h.unwrap_or(96.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::FavoritesBar { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(64.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::WidgetEmbed { box_props, .. } => {
+                s.display = Display::Flex;
+                s.flex_direction = FlexDirection::Column;
+                apply_box_props(&mut s, box_props);
+            }
+            SkinNode::HomeBoard { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(320.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::List { box_props, .. }
+            | SkinNode::WidgetGrid { box_props, .. }
+            | SkinNode::WidgetToggleList { box_props, .. }
+            | SkinNode::SettingsPanel { box_props, .. }
+            | SkinNode::Surface { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(130.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Badge {
+                box_props,
+                text,
+                dot,
+                ..
+            } => {
+                let expanded = store.render_template(text);
+                let tw = measure_text_width(&self.font_ui, &expanded, 12.0).ceil();
+                let extra = if *dot { 32.0 } else { 20.0 };
+                s.size = Size {
+                    width: length(box_props.w.unwrap_or((tw + extra).max(44.0))),
+                    height: length(box_props.h.unwrap_or(26.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Divider {
+                box_props,
+                orientation,
+                label,
+                ..
+            } => {
+                let is_vert = orientation.as_deref() == Some("vertical");
+                s.size = if is_vert {
+                    Size {
+                        width: length(box_props.w.unwrap_or(10.0)),
+                        height: box_props.h.map(length).unwrap_or(Dimension::Auto),
+                    }
+                } else {
+                    Size {
+                        width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                        height: length(box_props.h.unwrap_or(if label.is_some() { 20.0 } else { 8.0 })),
+                    }
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Switch { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(38.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Tabs { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(40.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Slider { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(38.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Dropdown { box_props, .. } => {
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(38.0)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+        }
+        s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_built_node(
+        &mut self,
+        taffy: &TaffyTree<()>,
+        plan: &[BuiltNode],
+        idx: usize,
+        parent_x: f32,
+        parent_y: f32,
+        parent_opacity: f32,
+        state_opacity: f32,
+        palette: &Palette,
+        store: &WidgetStateStore,
+        max_bottom: &mut f32,
+    ) {
+        let item = &plan[idx];
+        let Ok(layout) = taffy.layout(item.taffy_id) else {
+            return;
+        };
+
+        let x = parent_x + layout.location.x;
+        let y = parent_y + layout.location.y;
+        let w = layout.size.width;
+        let h = layout.size.height;
+        let opacity = if item.in_state_switch {
+            parent_opacity * state_opacity
+        } else {
+            parent_opacity
+        };
+        let default_radius = self.manifest.style.corner_radius;
+
+        if w > 0.0 && h > 0.0 {
+            *max_bottom = max_bottom.max(y + h);
+        }
+
+        match &item.node {
+            SkinNode::Row {
+                card,
+                border,
+                radius,
+                chamfer,
+                shadow,
+                ..
+            }
+            | SkinNode::Col {
+                card,
+                border,
+                radius,
+                chamfer,
+                shadow,
+                ..
+            } => {
+                if let Some(card_token) = card {
+                    let r = radius.unwrap_or(default_radius);
+                    let fill = scale_alpha(resolve_color(card_token, palette), opacity);
+                    let border_c = scale_alpha(
+                        resolve_color(border.as_deref().unwrap_or("border"), palette),
+                        opacity,
+                    );
+                    if let Some(cut) = chamfer {
+                        if self.gpu_mode && *cut > 0.5 {
+                            self.draw_cmds.push(UiDrawCmd::ChamferCard {
+                                x,
+                                y,
+                                w,
+                                h,
+                                cut: *cut,
+                                fill_rgba: fill,
+                                stroke_rgba: border_c,
+                                stroke_width: 1.4,
+                            });
+                        } else {
+                            self.draw_rounded_card(x, y, w, h, r, fill, border_c, 1.2);
+                        }
+                    } else {
+                        if *shadow {
+                            self.draw_soft_shadow(x, y, w, h, r, opacity);
+                        }
+                        self.draw_rounded_card(x, y, w, h, r, fill, border_c, 1.2);
+                    }
+                }
+                for &c_idx in &item.children_indices {
+                    self.render_built_node(
+                        taffy,
+                        plan,
+                        c_idx,
+                        x,
+                        y,
+                        opacity,
+                        state_opacity,
+                        palette,
+                        store,
+                        max_bottom,
+                    );
+                }
+            }
+            SkinNode::StateSwitch { .. } => {
+                let (mut sx, mut sy) = self.state_slide;
+                // Subtle live rubber-band swipe feedback while dragging (controlled by theme `animation.swipe_rubber_band`).
+                if self.manifest.animation.swipe_rubber_band {
+                    if let Some((psx, psy, pcx, pcy, _, true, _)) = self.pending_swipe {
+                        let dx = pcx - psx;
+                        let dy = pcy - psy;
+                        if dx.abs() >= dy.abs() {
+                            sx += (dx * 0.28).clamp(-42.0, 42.0);
+                        } else {
+                            sy += (dy * 0.22).clamp(-28.0, 28.0);
+                        }
+                    }
+                }
+                for &c_idx in &item.children_indices {
+                    self.render_built_node(
+                        taffy,
+                        plan,
+                        c_idx,
+                        x + sx,
+                        y + sy,
+                        opacity,
+                        state_opacity,
+                        palette,
+                        store,
+                        max_bottom,
+                    );
+                }
+            }
+            SkinNode::Spacer { .. } => {}
+            SkinNode::Text {
+                text,
+                size,
+                font,
+                color,
+                align,
+                ..
+            } => {
+                let expanded = store.render_template(text);
+                let c = scale_alpha(resolve_color(color.as_deref().unwrap_or("text"), palette), opacity);
+                let f = if font.as_deref() == Some("mono") {
+                    &self.font_mono
+                } else {
+                    &self.font_ui
+                };
+                let draw_x = if align.as_deref() == Some("center") {
+                    x + (w - measure_text_width(f, &expanded, *size)) * 0.5
+                } else {
+                    x
+                };
+                self.draw_text(font.as_deref() == Some("mono"), &expanded, draw_x, y, *size, c);
+            }
+            SkinNode::Bar {
+                value_key, color, ..
+            } => {
+                let r = (h * 0.5).min(6.0);
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    r,
+                    scale_alpha([148, 163, 184, 52], opacity),
+                    [0, 0, 0, 0],
+                    0.0,
+                );
+                let frac = (store.get_f32(value_key).unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+                if frac > 0.01 {
+                    let c = scale_alpha(resolve_color(color.as_deref().unwrap_or("accent"), palette), opacity);
+                    self.draw_rounded_card(x, y, (w * frac).max(h), h, r, c, [0, 0, 0, 0], 0.0);
+                }
+            }
+            SkinNode::Button {
+                label,
+                sublabel,
+                badge,
+                status_key,
+                shape,
+                borderless,
+                active_state,
+                font_size,
+                on_click,
+                ..
+            } => {
+                let hover_t = self.hover_progress.get(on_click).copied().unwrap_or(0.0);
+                let status_val = status_key
+                    .as_deref()
+                    .and_then(|k| store.get_string(k))
+                    .unwrap_or_default();
+                let status_upper = status_val.to_ascii_uppercase();
+
+                let is_error = status_upper.contains("ERROR")
+                    || status_upper.contains("FAIL")
+                    || status_upper.contains("TIMEOUT");
+                let is_active = active_state.as_deref() == Some(self.active_state.as_str())
+                    || status_upper == "ON"
+                    || status_upper == "TRUE"
+                    || status_upper.contains("ACTIVE")
+                    || status_upper.contains("SENT")
+                    || status_upper.contains("OK")
+                    || status_upper.contains("OPEN");
+
+                let (base_fill, base_border, status_color, stroke_w) = if is_error {
+                    (with_alpha(palette.danger, 72), with_alpha(palette.danger, 200), palette.danger, 1.2)
+                } else if is_active {
+                    (with_alpha(palette.accent, 115), with_alpha(palette.accent, 210), palette.text, if *borderless { 0.0 } else { 1.2 })
+                } else if *borderless {
+                    let hf = lerp_rgba([0, 0, 0, 0], palette.button_hover_bg, hover_t);
+                    let hb = lerp_rgba([0, 0, 0, 0], [255, 255, 255, 95], hover_t);
+                    (hf, hb, palette.muted, if hover_t > 0.05 { 0.8 * hover_t } else { 0.0 })
+                } else {
+                    let hf = lerp_rgba(palette.button_bg, palette.button_hover_bg, hover_t);
+                    let hb = lerp_rgba(palette.border, palette.accent, hover_t);
+                    (hf, hb, palette.muted, 1.0 + 0.5 * hover_t)
+                };
+
+                let btn_radius = match shape.as_deref() {
+                    Some("circle") | Some("pill") => w.min(h) * 0.5,
+                    _ => self.manifest.style.button_radius.min(h * 0.5),
+                };
+
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    btn_radius,
+                    scale_alpha(base_fill, opacity),
+                    scale_alpha(base_border, opacity),
+                    stroke_w,
+                );
+
+                let lbl_text = store.render_template(label);
+                let show_status_sub = status_key.is_some() && h > 48.0;
+                let is_centered = (matches!(shape.as_deref(), Some("circle") | Some("pill"))
+                    || (status_key.is_some() && h <= 48.0))
+                    && badge.is_none()
+                    && sublabel.is_none()
+                    && !show_status_sub;
+
+                if is_centered {
+                    let lbl_size = font_size.unwrap_or(if h <= 56.0 { 14.0 } else { 16.0 });
+                    let tw = measure_text_width(&self.font_ui, &lbl_text, lbl_size);
+                    let tx = x + (w - tw) * 0.5;
+                    let ty = y + (h - lbl_size) * 0.46;
+                    self.draw_text(false,
+                        &lbl_text,
+                        tx,
+                        ty,
+                        lbl_size,
+                        scale_alpha(palette.text, opacity),
+                    );
+                } else {
+                    let mut ty = y + 10.0;
+                    if let Some(b) = badge {
+                        self.draw_text(true,
+                            &store.render_template(b),
+                            x + 14.0,
+                            ty,
+                            11.0,
+                            scale_alpha(palette.accent, opacity),
+                        );
+                        ty += 16.0;
+                    }
+                    let lbl_size = font_size.unwrap_or(
+                        if badge.is_none() && sublabel.is_none() && status_key.is_none() {
+                            17.0
+                        } else {
+                            15.5
+                        },
+                    );
+                    if badge.is_none() && sublabel.is_none() && status_key.is_none() {
+                        ty = y + (h - lbl_size) * 0.45;
+                    }
+                    self.draw_text(false,
+                        &truncate_str(&lbl_text, 16),
+                        x + 14.0,
+                        ty,
+                        lbl_size,
+                        scale_alpha(palette.text, opacity),
+                    );
+                    if let Some(sub) = sublabel {
+                        let sub_text = store.render_template(sub);
+                        self.draw_text(true,
+                            &truncate_str(&sub_text, 18),
+                            x + 14.0,
+                            ty + 22.0,
+                            11.0,
+                            scale_alpha(status_color, opacity),
+                        );
+                    } else if !status_val.is_empty() {
+                        self.draw_text(true,
+                            &truncate_str(&status_val, 18),
+                            x + 14.0,
+                            ty + 22.0,
+                            11.0,
+                            scale_alpha(status_color, opacity),
+                        );
+                    }
+                }
+
+                self.hit_rects.push(HitRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    command: on_click.clone(),
+                });
+            }
+            SkinNode::List {
+                items_key,
+                title,
+                empty_text,
+                row_height,
+                font_size,
+                padding,
+                on_item_click,
+                after_click_state,
+                ..
+            } => {
+                let row_step = row_height.unwrap_or(44.0).max(28.0);
+                let row_card_h = (row_step - 6.0).max(22.0);
+                let row_font = font_size.unwrap_or(14.0);
+                let pad_x = padding.unwrap_or(10.0);
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    default_radius,
+                    scale_alpha(palette.surface, opacity),
+                    scale_alpha(palette.border, opacity),
+                    1.2,
+                );
+                let items = store
+                    .get_value(items_key)
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let max_rows = ((h - 38.0) / row_step).floor().max(1.0) as usize;
+                let max_scroll = items.len().saturating_sub(max_rows);
+                if self.list_scroll > max_scroll {
+                    self.list_scroll = max_scroll;
+                }
+                let header_text = match title {
+                    Some(t) => format!("{} ({})", store.render_template(t), items.len()),
+                    None => format!("ITEMS ({})", items.len()),
+                };
+                self.draw_text(
+                    true,
+                    &header_text,
+                    x + 14.0,
+                    y + 10.0,
+                    12.0,
+                    scale_alpha(palette.accent, opacity),
+                );
+                if max_scroll > 0 {
+                    // Clickable Up / Down scroll buttons in header (in addition to thumbstick scroll)
+                    let up_x = x + w - 92.0;
+                    let dn_x = x + w - 48.0;
+                    let btn_y = y + 5.0;
+                    for (bx, lbl, cmd_s) in [
+                        (up_x, "▲", "list_scroll:up"),
+                        (dn_x, "▼", "list_scroll:down"),
+                    ] {
+                        let hov = self.hover_progress.get(cmd_s).copied().unwrap_or(0.0);
+                        let bg = lerp_rgba(palette.button_bg, palette.button_hover_bg, hov);
+                        self.draw_rounded_card(bx, btn_y, 38.0, 22.0, 8.0, scale_alpha(bg, opacity), scale_alpha(palette.border, opacity), 1.0);
+                        self.draw_text(false, lbl, bx + 13.0, btn_y + 4.0, 11.0, scale_alpha(palette.text, opacity));
+                        self.hit_rects.push(HitRect {
+                            x: bx,
+                            y: btn_y,
+                            w: 38.0,
+                            h: 22.0,
+                            command: cmd_s.to_string(),
+                        });
+                    }
+                }
+                if items.is_empty() {
+                    let msg = empty_text.as_deref().unwrap_or("No items yet.");
+                    self.draw_text(
+                        false,
+                        msg,
+                        x + 16.0,
+                        y + 42.0,
+                        13.0,
+                        scale_alpha(palette.muted, opacity),
+                    );
+                } else {
+                    for (i, it) in items.iter().skip(self.list_scroll).take(max_rows).enumerate() {
+                        let abs_idx = self.list_scroll + i;
+                        let iy = y + 32.0 + (i as f32) * row_step;
+                        let t = it.get("title").and_then(Value::as_str).unwrap_or("Item");
+                        let b = it.get("content").and_then(Value::as_str).unwrap_or("");
+                        let s = it.get("source").and_then(Value::as_str).unwrap_or("");
+                        let id_str = it.get("id").and_then(Value::as_str).unwrap_or("");
+                        let row_cmd = on_item_click.as_ref().map(|tpl| {
+                            let mut c = tpl
+                                .replace("{index}", &abs_idx.to_string())
+                                .replace("{id}", id_str)
+                                .replace("{title}", t);
+                            if let Some(st) = after_click_state.as_deref() {
+                                c.push_str(";set_state:");
+                                c.push_str(st);
+                            }
+                            c
+                        });
+                        let hov = row_cmd
+                            .as_ref()
+                            .and_then(|c| self.hover_progress.get(c).copied())
+                            .unwrap_or(0.0);
+                        let bg = lerp_rgba(palette.button_bg, palette.button_hover_bg, hov);
+                        let brd = if hov > 0.05 { palette.accent } else { palette.border };
+                        self.draw_rounded_card(
+                            x + pad_x,
+                            iy,
+                            w - pad_x * 2.0,
+                            row_card_h,
+                            10.0,
+                            scale_alpha(bg, opacity),
+                            scale_alpha(brd, opacity),
+                            if hov > 0.05 { 1.4 } else { 1.0 },
+                        );
+                        if b.is_empty() {
+                            self.draw_text(false, &truncate_str(t, 52), x + pad_x + 10.0, iy + (row_card_h - row_font) * 0.45, row_font, scale_alpha(palette.text, opacity));
+                        } else {
+                            self.draw_text(false, &truncate_str(t, 46), x + pad_x + 10.0, iy + 5.0, (row_font - 1.0).max(10.0), scale_alpha(palette.text, opacity));
+                            self.draw_text(false, &truncate_str(b, 58), x + pad_x + 10.0, iy + 21.0, (row_font - 3.0).max(9.0), scale_alpha(palette.muted, opacity));
+                        }
+                        if !s.is_empty() {
+                            self.draw_text(true, &truncate_str(s, 12), x + w - 108.0, iy + (row_card_h - 11.0) * 0.45, 11.0, scale_alpha(palette.accent, opacity));
+                        }
+                        if let Some(cmd_str) = row_cmd {
+                            self.hit_rects.push(HitRect {
+                                x: x + pad_x,
+                                y: iy,
+                                w: w - pad_x * 2.0,
+                                h: row_card_h,
+                                command: cmd_str,
+                            });
+                        }
+                    }
+                }
+            }
+            SkinNode::WidgetGrid {
+                columns,
+                rows,
+                gap,
+                padding,
+                card_height,
+                font_size,
+                title,
+                empty_text,
+                ..
+            } => {
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    default_radius,
+                    scale_alpha(palette.surface, opacity),
+                    scale_alpha(palette.border, opacity),
+                    1.2,
+                );
+                let items = store
+                    .get_value("_registry.widget_actions")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let header_text = match title {
+                    Some(t) => format!("{} ({})", store.render_template(t), items.len()),
+                    None => format!("APPS ({})", items.len()),
+                };
+                self.draw_text(
+                    true,
+                    &header_text,
+                    x + 16.0,
+                    y + 12.0,
+                    12.0,
+                    scale_alpha(palette.accent, opacity),
+                );
+                if items.is_empty() {
+                    let msg = empty_text
+                        .as_deref()
+                        .unwrap_or("No enabled apps. Open Settings to enable.");
+                    self.draw_text(
+                        false,
+                        msg,
+                        x + 16.0,
+                        y + 44.0,
+                        13.0,
+                        scale_alpha(palette.muted, opacity),
+                    );
+                } else {
+                    let cols = (*columns).clamp(1, 5);
+                    let row_count = rows.unwrap_or_else(|| if h >= 175.0 { 2 } else { 1 }).clamp(1, 3);
+                    let per_page = (cols * row_count).max(1);
+                    let total_pages = (items.len() + per_page - 1) / per_page;
+                    let page = self.grid_page.min(total_pages.saturating_sub(1));
+                    let has_pager = total_pages > 1;
+                    let pager_h = if has_pager { 22.0 } else { 0.0 };
+
+                    let pad_x = padding.unwrap_or(14.0);
+                    let gap = gap.unwrap_or(10.0);
+                    let grid_w = (w - pad_x * 2.0).max(60.0);
+                    let cell_w = (grid_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                    let avail_h = (h - 44.0 - pager_h).max(46.0);
+                    let cell_h = card_height.unwrap_or_else(|| {
+                        ((avail_h - gap * (row_count as f32 - 1.0)) / row_count as f32)
+                            .clamp(46.0, 82.0)
+                    });
+                    let grid_font_size = font_size.unwrap_or(14.5);
+                    let start_y = y + 32.0;
+
+                    for (i, it) in items.iter().skip(page * per_page).take(per_page).enumerate() {
+                        let col_i = i % cols;
+                        let row_i = i / cols;
+                        let cx = x + pad_x + (col_i as f32) * (cell_w + gap);
+                        let cy = start_y + (row_i as f32) * (cell_h + gap);
+                        let wid = it.get("widget_id").and_then(Value::as_str).unwrap_or("");
+                        let wname = it.get("widget_name").and_then(Value::as_str).unwrap_or(wid);
+                        let label = it.get("label").and_then(Value::as_str).unwrap_or("Action");
+                        let on_click = it.get("on_click").and_then(Value::as_str).unwrap_or("");
+                        let state_key = it.get("state_key").and_then(Value::as_str);
+                        let icon_name = it.get("icon").and_then(Value::as_str).unwrap_or("app");
+                        let icon_path = it.get("icon_path").and_then(Value::as_str);
+
+                        let connected = store
+                            .get_value(&format!("{wid}._connected"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let active_toggle = state_key
+                            .and_then(|k| store.get_value(k))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let hover_t = self.hover_progress.get(on_click).copied().unwrap_or(0.0);
+
+                        let (fill, border) = if active_toggle {
+                            (with_alpha(palette.accent, 96), with_alpha(palette.accent, 220))
+                        } else {
+                            (
+                                lerp_rgba(palette.button_bg, palette.button_hover_bg, hover_t),
+                                lerp_rgba(palette.border, palette.accent, hover_t),
+                            )
+                        };
+                        let cell_r = self.manifest.style.button_radius.min(cell_h * 0.5);
+                        self.draw_rounded_card(
+                            cx,
+                            cy,
+                            cell_w,
+                            cell_h,
+                            cell_r,
+                            scale_alpha(fill, opacity),
+                            scale_alpha(border, opacity),
+                            1.0 + 0.5 * hover_t,
+                        );
+
+                        let icon_x = cx + 12.0;
+                        let icon_y = cy + (cell_h - 26.0) * 0.5;
+                        let tint = if active_toggle { palette.text } else { palette.accent };
+                        self.draw_themed_icon(wid, icon_name, icon_path, icon_x, icon_y, 26.0, tint, palette, opacity);
+
+                        let dot_color = scale_alpha(
+                            if connected { palette.success } else { [100, 116, 139, 180] },
+                            opacity,
+                        );
+                        self.draw_circle(cx + cell_w - 13.0, cy + 13.0, 3.8, dot_color);
+                        let text_x = cx + 44.0;
+                        self.draw_text(true, &truncate_str(wname, 11), text_x, cy + 7.0, 10.0, scale_alpha(palette.accent, opacity));
+                        self.draw_text(false, &truncate_str(label, 11), text_x, cy + 22.0, grid_font_size, scale_alpha(palette.text, opacity));
+                        if cell_h >= 60.0 {
+                            let sub = if active_toggle { "ON" } else if connected { "ONLINE" } else { "OFFLINE" };
+                            self.draw_text(true, sub, text_x, cy + cell_h - 17.0, 10.0, scale_alpha(if active_toggle || connected { palette.success } else { palette.muted }, opacity));
+                        }
+
+                        self.hit_rects.push(HitRect {
+                            x: cx,
+                            y: cy,
+                            w: cell_w,
+                            h: cell_h,
+                            command: on_click.to_string(),
+                        });
+                    }
+
+                    // Draw clickable page dot indicators (Android launcher style) at bottom.
+                    if has_pager {
+                        let dot_spacing = 18.0;
+                        let total_dots_w = (total_pages as f32 - 1.0) * dot_spacing;
+                        let dots_start_x = x + w * 0.5 - total_dots_w * 0.5;
+                        let dots_cy = y + h - 12.0;
+
+                        // Prev / Next arrow buttons flanking the dots
+                        let prev_p = if page == 0 { total_pages - 1 } else { page - 1 };
+                        let next_p = (page + 1) % total_pages;
+                        let prev_x = dots_start_x - 32.0;
+                        let next_x = dots_start_x + total_dots_w + 18.0;
+                        self.draw_text(true, "<", prev_x, dots_cy - 7.0, 13.0, scale_alpha(palette.muted, opacity));
+                        self.hit_rects.push(HitRect {
+                            x: prev_x - 8.0,
+                            y: dots_cy - 11.0,
+                            w: 24.0,
+                            h: 22.0,
+                            command: format!("set_grid_page:{prev_p}"),
+                        });
+                        self.draw_text(true, ">", next_x, dots_cy - 7.0, 13.0, scale_alpha(palette.muted, opacity));
+                        self.hit_rects.push(HitRect {
+                            x: next_x - 8.0,
+                            y: dots_cy - 11.0,
+                            w: 24.0,
+                            h: 22.0,
+                            command: format!("set_grid_page:{next_p}"),
+                        });
+
+                        for p in 0..total_pages {
+                            let dcx = dots_start_x + (p as f32) * dot_spacing;
+                            let is_cur = p == page;
+                            let r = if is_cur { 5.0 } else { 3.5 };
+                            let col = if is_cur {
+                                palette.accent
+                            } else {
+                                with_alpha(palette.muted, 135)
+                            };
+                            self.draw_circle(dcx, dots_cy, r, scale_alpha(col, opacity));
+                            self.hit_rects.push(HitRect {
+                                x: dcx - 8.0,
+                                y: dots_cy - 10.0,
+                                w: 16.0,
+                                h: 20.0,
+                                command: format!("set_grid_page:{p}"),
+                            });
+                        }
+                    }
+                }
+            }
+            SkinNode::FavoritesBar {
+                max_items,
+                shape,
+                gap,
+                empty_text,
+                ..
+            } => {
+                let all_items = store
+                    .get_value("_registry.widget_actions")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let favs: Vec<&Value> = all_items
+                    .iter()
+                    .filter(|it| it.get("favorite").and_then(Value::as_bool).unwrap_or(false))
+                    .collect();
+                // Fallback to first N enabled widgets if user hasn't pinned any favorites yet.
+                let shown: Vec<&Value> = if favs.is_empty() {
+                    all_items.iter().take((*max_items).max(1)).collect()
+                } else {
+                    favs.into_iter().take((*max_items).max(1)).collect()
+                };
+
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    default_radius.min(h * 0.5),
+                    scale_alpha(palette.surface, opacity),
+                    scale_alpha(palette.border, opacity),
+                    1.1,
+                );
+
+                if shown.is_empty() {
+                    let msg = empty_text.as_deref().unwrap_or("Pin favorites in Settings > Apps");
+                    self.draw_text(false, msg, x + 16.0, y + (h - 14.0) * 0.5, 12.5, scale_alpha(palette.muted, opacity));
+                } else {
+                    let count = shown.len();
+                    let pad = 10.0;
+                    let g = (*gap).max(4.0);
+                    let item_h = (h - pad * 2.0).max(32.0);
+                    let is_circle = shape.as_deref() == Some("circle");
+                    let item_w = if is_circle {
+                        item_h
+                    } else {
+                        ((w - pad * 2.0 - g * (count as f32 - 1.0)) / count as f32).max(44.0)
+                    };
+                    let total_w = item_w * count as f32 + g * (count as f32 - 1.0);
+                    let start_x = x + ((w - total_w) * 0.5).max(pad);
+                    let iy = y + (h - item_h) * 0.5;
+
+                    for (i, it) in shown.iter().enumerate() {
+                        let ix = start_x + (i as f32) * (item_w + g);
+                        let label = it.get("label").and_then(Value::as_str).unwrap_or("App");
+                        let on_click = it.get("on_click").and_then(Value::as_str).unwrap_or("");
+                        let icon_name = it.get("icon").and_then(Value::as_str).unwrap_or("app");
+                        let icon_path = it.get("icon_path").and_then(Value::as_str);
+                        let ht = self.hover_progress.get(on_click).copied().unwrap_or(0.0);
+                        let rad = match shape.as_deref() {
+                            Some("circle") | Some("pill") => item_h * 0.5,
+                            _ => self.manifest.style.button_radius.min(item_h * 0.5),
+                        };
+                        self.draw_rounded_card(
+                            ix,
+                            iy,
+                            item_w,
+                            item_h,
+                            rad,
+                            scale_alpha(lerp_rgba(palette.button_bg, palette.button_hover_bg, ht), opacity),
+                            scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                            1.0 + 0.5 * ht,
+                        );
+
+                        if is_circle || item_w < 88.0 {
+                            let ic_sz = 22.0;
+                            let ic_x = ix + (item_w - ic_sz) * 0.5;
+                            let ic_y = iy + (item_h - ic_sz) * 0.5;
+                            let wid_key = it.get("widget_id").and_then(Value::as_str).unwrap_or(icon_name);
+                            self.draw_themed_icon(wid_key, icon_name, icon_path, ic_x, ic_y, ic_sz, palette.accent, palette, opacity);
+                        } else {
+                            let ic_sz = 20.0;
+                            let ic_x = ix + 12.0;
+                            let ic_y = iy + (item_h - ic_sz) * 0.5;
+                            let wid_key = it.get("widget_id").and_then(Value::as_str).unwrap_or(icon_name);
+                            self.draw_themed_icon(wid_key, icon_name, icon_path, ic_x, ic_y, ic_sz, palette.accent, palette, opacity);
+                            self.draw_text(
+                                false,
+                                &truncate_str(label, 10),
+                                ix + 38.0,
+                                iy + (item_h - 15.0) * 0.5,
+                                13.5,
+                                scale_alpha(palette.text, opacity),
+                            );
+                        }
+
+                        self.hit_rects.push(HitRect {
+                            x: ix,
+                            y: iy,
+                            w: item_w,
+                            h: item_h,
+                            command: on_click.to_string(),
+                        });
+                    }
+                }
+            }
+            SkinNode::WidgetEmbed { empty_text, .. } => {
+                if item.children_indices.is_empty() {
+                    if let Some(msg) = empty_text {
+                        self.draw_rounded_card(
+                            x,
+                            y,
+                            w,
+                            h,
+                            default_radius,
+                            scale_alpha(palette.surface, opacity),
+                            scale_alpha(palette.border, opacity),
+                            1.0,
+                        );
+                        self.draw_text(false, msg, x + 16.0, y + (h - 14.0) * 0.5, 13.0, scale_alpha(palette.muted, opacity));
+                    }
+                } else {
+                    for &c_idx in &item.children_indices {
+                        self.render_built_node(
+                            taffy,
+                            plan,
+                            c_idx,
+                            x,
+                            y,
+                            opacity,
+                            state_opacity,
+                            palette,
+                            store,
+                            max_bottom,
+                        );
+                    }
+                }
+            }
+            SkinNode::HomeBoard {
+                columns,
+                rows,
+                gap,
+                padding,
+                header_height,
+                title_size,
+                edit_button_w,
+                edit_button_h,
+                show_edit_button,
+                ..
+            } => {
+                let cols = (*columns).clamp(2, 6);
+                let row_cnt = (*rows).clamp(2, 5);
+                let g = if *gap > 0.5 { *gap } else { 10.0 };
+                let pad = padding.unwrap_or(12.0);
+                let show_eb = show_edit_button.unwrap_or(true);
+                let header_h = header_height.unwrap_or(44.0);
+                let hdr_title_sz = title_size.unwrap_or(12.5);
+                let eb_w = edit_button_w.unwrap_or(108.0);
+                let eb_h = edit_button_h.unwrap_or(36.0);
+
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    default_radius,
+                    scale_alpha(palette.surface, opacity),
+                    scale_alpha(
+                        if self.board_edit_mode {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                        opacity,
+                    ),
+                    if self.board_edit_mode { 1.8 } else { 1.1 },
+                );
+
+                // Header bar with comfortable Edit / Done button
+                let title_txt = if let Some((pc, pr)) = self.board_pick_cell {
+                    format!("ADD TO CELL ({pc}, {pr})  •  Choose App or Widget")
+                } else if self.board_edit_mode {
+                    "HOME BOARD  •  Drag to move  •  Tap + to add".to_string()
+                } else {
+                    "HOME BOARD".to_string()
+                };
+                self.draw_text(
+                    true,
+                    &title_txt,
+                    x + pad,
+                    y + (header_h - hdr_title_sz) * 0.45,
+                    hdr_title_sz,
+                    scale_alpha(palette.accent, opacity),
+                );
+                if show_eb || self.board_pick_cell.is_some() {
+                    let eb_x = x + w - eb_w - pad;
+                    let eb_y = y + ((header_h - eb_h) * 0.5).max(4.0);
+                    let (eb_cmd, eb_label) = if self.board_pick_cell.is_some() {
+                        ("board_pick_cancel", "Cancel")
+                    } else if self.board_edit_mode {
+                        ("toggle_board_edit", "Done")
+                    } else {
+                        ("toggle_board_edit", "Edit")
+                    };
+                    let eb_hov = self.hover_progress.get(eb_cmd).copied().unwrap_or(0.0);
+                    let eb_base = if self.board_edit_mode && self.board_pick_cell.is_none() {
+                        with_alpha(palette.accent, 210)
+                    } else {
+                        palette.button_bg
+                    };
+                    let eb_fill = lerp_rgba(eb_base, palette.button_hover_bg, eb_hov);
+                    self.draw_rounded_card(
+                        eb_x,
+                        eb_y,
+                        eb_w,
+                        eb_h,
+                        eb_h * 0.5,
+                        scale_alpha(eb_fill, opacity),
+                        scale_alpha(if eb_hov > 0.05 { palette.accent } else { palette.border }, opacity),
+                        if eb_hov > 0.05 { 1.5 } else { 1.1 },
+                    );
+                    self.draw_text(
+                        true,
+                        eb_label,
+                        eb_x + (eb_w * 0.26),
+                        eb_y + (eb_h - 14.0) * 0.45,
+                        14.0,
+                        scale_alpha(palette.text, opacity),
+                    );
+                    self.hit_rects.push(HitRect {
+                        x: eb_x,
+                        y: eb_y,
+                        w: eb_w,
+                        h: eb_h,
+                        command: eb_cmd.into(),
+                    });
+                }
+
+                let gx = x + pad;
+                let gy = y + header_h + 6.0;
+                let gw = (w - pad * 2.0).max(80.0);
+                let gh = (h - header_h - pad - 6.0).max(80.0);
+                let cw = (gw - g * (cols as f32 - 1.0)) / cols as f32;
+                let ch = (gh - g * (row_cnt as f32 - 1.0)) / row_cnt as f32;
+                self.board_geom = Some((gx, gy, cw, ch, cols, row_cnt, g));
+
+                let board_items = store
+                    .get_value("_registry.home_board")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let actions = store
+                    .get_value("_registry.widget_actions")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+
+                // Interactive App / Widget Picker view when the user tapped `+` on a cell
+                if let Some((pc, pr)) = self.board_pick_cell {
+                    let mut choices: Vec<(String, String, String, String, String)> = Vec::new();
+                    let mut seen_apps = std::collections::HashSet::new();
+                    for a in &actions {
+                        let wid = a.get("widget_id").and_then(Value::as_str).unwrap_or("");
+                        if wid.is_empty() || !seen_apps.insert(wid.to_string()) {
+                            continue;
+                        }
+                        let wname = a.get("widget_name").and_then(Value::as_str).unwrap_or(wid);
+                        let lbl = a.get("label").and_then(Value::as_str).unwrap_or(wname);
+                        choices.push((
+                            lbl.to_string(),
+                            "APP".to_string(),
+                            "app".to_string(),
+                            wid.to_string(),
+                            String::new(),
+                        ));
+                    }
+                    let mut embed_keys: Vec<(String, String)> =
+                        self.widget_embeds.keys().cloned().collect();
+                    embed_keys.sort();
+                    for (wid, var) in embed_keys {
+                        let nice = if var == "default" {
+                            wid.clone()
+                        } else {
+                            format!("{wid} ({var})")
+                        };
+                        choices.push((
+                            nice,
+                            "WIDGET".to_string(),
+                            "embed".to_string(),
+                            wid,
+                            if var == "default" { String::new() } else { var },
+                        ));
+                    }
+
+                    let p_cols = 3usize;
+                    let p_gap = 8.0;
+                    let card_w = (gw - p_gap * (p_cols as f32 - 1.0)) / p_cols as f32;
+                    let card_h = 54.0;
+                    let max_rows = ((gh + p_gap) / (card_h + p_gap)).floor().max(1.0) as usize;
+                    for (ci, (title, badge, kind, app_id, variant)) in
+                        choices.iter().take(p_cols * max_rows).enumerate()
+                    {
+                        let cc = ci % p_cols;
+                        let rr = ci / p_cols;
+                        let cx = gx + cc as f32 * (card_w + p_gap);
+                        let cy = gy + rr as f32 * (card_h + p_gap);
+                        let cmd = format!("board_choose:{pc}:{pr}:{kind}:{app_id}:{variant}");
+                        let hov = self.hover_progress.get(&cmd).copied().unwrap_or(0.0);
+                        let fill = lerp_rgba(palette.button_bg, palette.button_hover_bg, hov);
+                        let brd = if hov > 0.05 { palette.accent } else { palette.border };
+                        self.draw_rounded_card(
+                            cx,
+                            cy,
+                            card_w,
+                            card_h,
+                            12.0,
+                            scale_alpha(fill, opacity),
+                            scale_alpha(brd, opacity),
+                            if hov > 0.05 { 1.6 } else { 1.0 },
+                        );
+                        self.draw_text(
+                            false,
+                            &truncate_str(title, 20),
+                            cx + 12.0,
+                            cy + 10.0,
+                            14.0,
+                            scale_alpha(palette.text, opacity),
+                        );
+                        self.draw_text(
+                            true,
+                            badge,
+                            cx + 12.0,
+                            cy + 31.0,
+                            10.5,
+                            scale_alpha(
+                                if kind == "embed" { palette.accent } else { palette.muted },
+                                opacity,
+                            ),
+                        );
+                        self.hit_rects.push(HitRect {
+                            x: cx,
+                            y: cy,
+                            w: card_w,
+                            h: card_h,
+                            command: cmd,
+                        });
+                    }
+                    return;
+                }
+
+                // Track occupied cells for edit-mode `+` buttons
+                let mut occupied = vec![false; cols * row_cnt];
+                for it in &board_items {
+                    let c = it.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let r = it.get("row").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let sx = it.get("span_x").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+                    let sy = it.get("span_y").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+                    for rr in r..(r + sy).min(row_cnt) {
+                        for cc in c..(c + sx).min(cols) {
+                            occupied[rr * cols + cc] = true;
+                        }
+                    }
+                }
+
+                // Draw edit-mode empty drop cells (`+` to add app/widget) & live drop highlight
+                let drag_target_cell = self
+                    .board_dragging
+                    .filter(|(_, _, _, _, _, _, active)| *active)
+                    .map(|(_, _, _, dx, dy, _, _)| {
+                        let tc = (((dx - gx) / (cw + g)).floor() as isize)
+                            .clamp(0, cols.saturating_sub(1) as isize) as usize;
+                        let tr = (((dy - gy) / (ch + g)).floor() as isize)
+                            .clamp(0, row_cnt.saturating_sub(1) as isize) as usize;
+                        (tc, tr)
+                    });
+
+                if self.board_edit_mode {
+                    for rr in 0..row_cnt {
+                        for cc in 0..cols {
+                            let cx = gx + cc as f32 * (cw + g);
+                            let cy = gy + rr as f32 * (ch + g);
+                            let is_drop = drag_target_cell == Some((cc, rr));
+                            if is_drop || !occupied[rr * cols + cc] {
+                                let fill = if is_drop {
+                                    with_alpha(palette.accent, 90)
+                                } else {
+                                    with_alpha(palette.button_bg, 65)
+                                };
+                                let border = if is_drop {
+                                    palette.accent
+                                } else {
+                                    with_alpha(palette.border, 100)
+                                };
+                                self.draw_rounded_card(
+                                    cx,
+                                    cy,
+                                    cw,
+                                    ch,
+                                    14.0,
+                                    scale_alpha(fill, opacity),
+                                    scale_alpha(border, opacity),
+                                    if is_drop { 2.0 } else { 1.0 },
+                                );
+                                if !occupied[rr * cols + cc] {
+                                    self.draw_text(
+                                        false,
+                                        "+",
+                                        cx + cw * 0.5 - 5.0,
+                                        cy + ch * 0.5 - 10.0,
+                                        20.0,
+                                        scale_alpha(palette.muted, opacity),
+                                    );
+                                    self.hit_rects.push(HitRect {
+                                        x: cx,
+                                        y: cy,
+                                        w: cw,
+                                        h: ch,
+                                        command: format!("board_pick:{cc}:{rr}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Draw placed items (App shortcuts & inline Embed cards)
+                for (idx, it) in board_items.iter().enumerate() {
+                    let c = it.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let r = it.get("row").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if c >= cols || r >= row_cnt {
+                        continue;
+                    }
+                    let sx = it
+                        .get("span_x")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1) as usize;
+                    let sy = it
+                        .get("span_y")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1) as usize;
+                    let sx = sx.min(cols - c);
+                    let sy = sy.min(row_cnt - r);
+                    let kind = it.get("kind").and_then(Value::as_str).unwrap_or("app");
+                    let app_id = it.get("app_id").and_then(Value::as_str).unwrap_or("");
+
+                    let ix = gx + c as f32 * (cw + g);
+                    let iy = gy + r as f32 * (ch + g);
+                    let iw = cw * sx as f32 + g * (sx.saturating_sub(1) as f32);
+                    let ih = ch * sy as f32 + g * (sy.saturating_sub(1) as f32);
+
+                    let is_being_dragged = self
+                        .board_dragging
+                        .filter(|(_, _, _, _, _, _, active)| *active)
+                        .map(|(di, _, _, _, _, _, _)| di)
+                        == Some(idx);
+                    let item_op = if is_being_dragged { opacity * 0.4 } else { opacity };
+
+                    let act = actions
+                        .iter()
+                        .find(|a| a.get("widget_id").and_then(Value::as_str) == Some(app_id));
+                    let label = act
+                        .and_then(|a| a.get("label").and_then(Value::as_str))
+                        .unwrap_or(app_id);
+                    let on_click = act
+                        .and_then(|a| a.get("on_click").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let icon_name = act
+                        .and_then(|a| a.get("icon").and_then(Value::as_str))
+                        .unwrap_or("app");
+                    let icon_path = act.and_then(|a| a.get("icon_path").and_then(Value::as_str));
+
+                    let ht = self.hover_progress.get(on_click).copied().unwrap_or(0.0);
+                    let fill = lerp_rgba(palette.button_bg, palette.button_hover_bg, ht);
+                    let border = if self.board_edit_mode {
+                        palette.accent
+                    } else {
+                        lerp_rgba(palette.border, palette.accent, ht)
+                    };
+                    self.draw_rounded_card(
+                        ix,
+                        iy,
+                        iw,
+                        ih,
+                        16.0,
+                        scale_alpha(fill, item_op),
+                        scale_alpha(border, item_op),
+                        1.1 + 0.4 * ht,
+                    );
+
+                    if kind == "embed" && app_id == "media" {
+                        let title = store
+                            .get_value("media.title")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "Media".to_string());
+                        let play_lbl = store
+                            .get_value("media.play_label")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "Play".to_string());
+                        self.draw_text(false, &truncate_str(&title, 22), ix + 12.0, iy + 10.0, 13.5, scale_alpha(palette.text, item_op));
+                        if !self.board_edit_mode {
+                            let by = iy + ih - 38.0;
+                            let bw = ((iw - 32.0) / 3.0).max(40.0);
+                            for (bi, (bl, bc)) in [
+                                ("⏮", "widget:media:prev"),
+                                (play_lbl.as_str(), "widget:media:play_pause"),
+                                ("⏭", "widget:media:next"),
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                let bx = ix + 10.0 + bi as f32 * (bw + 6.0);
+                                self.draw_rounded_card(bx, by, bw, 30.0, 15.0, scale_alpha(palette.surface, item_op), scale_alpha(palette.border, item_op), 1.0);
+                                self.draw_text(false, bl, bx + 12.0, by + 7.0, 12.0, scale_alpha(palette.text, item_op));
+                                self.hit_rects.push(HitRect { x: bx, y: by, w: bw, h: 30.0, command: (*bc).to_string() });
+                            }
+                        }
+                    } else if kind == "embed" && app_id == "obs" {
+                        let scene = store
+                            .get_value("obs.scene")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "OBS".to_string());
+                        let sl = store
+                            .get_value("obs.stream_label")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "Stream".to_string());
+                        let rl = store
+                            .get_value("obs.record_label")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "Rec".to_string());
+                        self.draw_text(false, &truncate_str(&format!("OBS • {scene}"), 22), ix + 12.0, iy + 10.0, 13.5, scale_alpha(palette.text, item_op));
+                        if !self.board_edit_mode {
+                            let by = iy + ih - 38.0;
+                            let bw = ((iw - 26.0) * 0.5).max(52.0);
+                            for (bi, (bl, bc)) in [
+                                (sl.as_str(), "widget:obs:toggle_stream"),
+                                (rl.as_str(), "widget:obs:toggle_record"),
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                let bx = ix + 10.0 + bi as f32 * (bw + 6.0);
+                                self.draw_rounded_card(bx, by, bw, 30.0, 15.0, scale_alpha(palette.surface, item_op), scale_alpha(palette.border, item_op), 1.0);
+                                self.draw_text(false, &truncate_str(bl, 10), bx + 10.0, by + 7.0, 12.0, scale_alpha(palette.text, item_op));
+                                self.hit_rects.push(HitRect { x: bx, y: by, w: bw, h: 30.0, command: (*bc).to_string() });
+                            }
+                        }
+                    } else {
+                        // App shortcut tile (centered icon + label)
+                        let ic_sz = 26.0;
+                        let ic_x = ix + (iw - ic_sz) * 0.5;
+                        let ic_y = iy + (ih - ic_sz - 18.0) * 0.5;
+                        self.draw_themed_icon(app_id, icon_name, icon_path, ic_x, ic_y, ic_sz, palette.accent, palette, item_op);
+                        let lbl = truncate_str(label, 11);
+                        let lw = measure_text_width(&self.font_ui, &lbl, 13.0);
+                        self.draw_text(
+                            false,
+                            &lbl,
+                            ix + ((iw - lw) * 0.5).max(6.0),
+                            iy + ih - 24.0,
+                            13.0,
+                            scale_alpha(palette.text, item_op),
+                        );
+                    }
+
+                    if self.board_edit_mode {
+                        // Small `×` delete button in top-right corner
+                        let del_x = ix + iw - 24.0;
+                        let del_y = iy + 4.0;
+                        self.draw_circle(del_x + 10.0, del_y + 10.0, 10.0, scale_alpha(palette.danger, opacity));
+                        self.draw_text(true, "x", del_x + 7.0, del_y + 3.0, 12.0, scale_alpha([255, 255, 255, 255], opacity));
+                        self.hit_rects.push(HitRect {
+                            x: ix,
+                            y: iy,
+                            w: iw,
+                            h: ih,
+                            command: format!("board_drag:{idx}"),
+                        });
+                        self.hit_rects.push(HitRect {
+                            x: del_x - 2.0,
+                            y: del_y - 2.0,
+                            w: 24.0,
+                            h: 24.0,
+                            command: format!("sys:board_remove:{idx}"),
+                        });
+                    } else if kind == "app" && !on_click.is_empty() {
+                        self.hit_rects.push(HitRect {
+                            x: ix,
+                            y: iy,
+                            w: iw,
+                            h: ih,
+                            command: on_click.to_string(),
+                        });
+                    }
+                }
+
+                // Draw floating ghost badge while dragging a tile in VR
+                if let Some((didx, _, _, dx, dy, _, true)) = self.board_dragging {
+                    if let Some(it) = board_items.get(didx) {
+                        let aid = it.get("app_id").and_then(Value::as_str).unwrap_or("App");
+                        self.draw_rounded_card(
+                            dx - 48.0,
+                            dy - 20.0,
+                            96.0,
+                            40.0,
+                            20.0,
+                            scale_alpha(with_alpha(palette.accent, 210), opacity),
+                            scale_alpha([255, 255, 255, 230], opacity),
+                            1.5,
+                        );
+                        self.draw_text(true, &truncate_str(aid, 10), dx - 34.0, dy - 7.0, 12.5, scale_alpha(palette.text, opacity));
+                    }
+                }
+            }
+            SkinNode::Icon {
+                name, size, color, ..
+            } => {
+                if self.gpu_mode {
+                    let col = resolve_color(color.as_deref().unwrap_or("accent"), palette);
+                    self.draw_cmds.push(UiDrawCmd::Icon {
+                        name: name.clone(),
+                        x: x + (w - size) * 0.5,
+                        y: y + (h - size) * 0.5,
+                        size: *size,
+                        rgba: scale_alpha(col, opacity),
+                    });
+                }
+            }
+            SkinNode::Image {
+                src,
+                opacity: img_op,
+                ..
+            } => {
+                if self.gpu_mode {
+                    let p = std::path::Path::new(src);
+                    let resolved = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else if let Some(dir) = &self.theme_dir {
+                        dir.join(p)
+                    } else {
+                        p.to_path_buf()
+                    };
+                    if resolved.is_file() {
+                        self.draw_cmds.push(UiDrawCmd::Image {
+                            path: resolved.to_string_lossy().to_string(),
+                            x,
+                            y,
+                            w,
+                            h,
+                            opacity: opacity * img_op.clamp(0.0, 1.0),
+                        });
+                    }
+                }
+            }
+            SkinNode::Ring {
+                value_key,
+                thickness,
+                color,
+                track_color,
+                label,
+                ..
+            } => {
+                let raw = store
+                    .get_value(value_key)
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32;
+                let frac = (raw / 100.0).clamp(0.0, 1.0);
+                let cx = x + w * 0.5;
+                let cy = y + h * 0.5;
+                let r = (w.min(h) * 0.5 - thickness * 0.5 - 2.0).max(6.0);
+                let fill = resolve_color(color.as_deref().unwrap_or("accent"), palette);
+                let track = resolve_color(track_color.as_deref().unwrap_or("button_bg"), palette);
+                if self.gpu_mode {
+                    self.draw_cmds.push(UiDrawCmd::Ring {
+                        cx,
+                        cy,
+                        r,
+                        thickness: *thickness,
+                        progress: frac,
+                        track_rgba: scale_alpha(track, opacity),
+                        fill_rgba: scale_alpha(fill, opacity),
+                    });
+                }
+                if let Some(lbl) = label {
+                    let text = store.render_template(lbl);
+                    let tw = measure_text_width(&self.font_mono, &text, 12.0);
+                    self.draw_text(
+                        true,
+                        &text,
+                        cx - tw * 0.5,
+                        cy - 7.0,
+                        12.0,
+                        scale_alpha(palette.text, opacity),
+                    );
+                }
+            }
+            SkinNode::WidgetToggleList {
+                title, empty_text, ..
+            } => {
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    default_radius,
+                    scale_alpha(palette.surface, opacity),
+                    scale_alpha(palette.border, opacity),
+                    1.2,
+                );
+                let items = store
+                    .get_value("_registry.widgets")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let header_text = match title {
+                    Some(t) => format!("{} ({})", store.render_template(t), items.len()),
+                    None => format!("WIDGETS ({})", items.len()),
+                };
+                self.draw_text(true, &header_text, x + 16.0, y + 12.0, 12.0, scale_alpha(palette.accent, opacity));
+                if items.is_empty() {
+                    let msg = empty_text
+                        .as_deref()
+                        .unwrap_or("Place widget.json in widgets/<id>/ to add widgets.");
+                    self.draw_text(false, msg, x + 16.0, y + 44.0, 13.0, scale_alpha(palette.muted, opacity));
+                } else {
+                    let row_h = 46.0;
+                    let row_gap = 6.0;
+                    let max_rows = ((h - 38.0) / (row_h + row_gap)).floor().max(1.0) as usize;
+                    for (i, it) in items.iter().take(max_rows).enumerate() {
+                        let ry = y + 34.0 + (i as f32) * (row_h + row_gap);
+                        let rx = x + 14.0;
+                        let rw = w - 28.0;
+                        let id = it.get("id").and_then(Value::as_str).unwrap_or("");
+                        let name = it.get("name").and_then(Value::as_str).unwrap_or(id);
+                        let kind = it.get("kind").and_then(Value::as_str).unwrap_or("EXTERNAL");
+                        let enabled = it.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                        let connected = store
+                            .get_value(&format!("{id}._connected"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let cmd = format!("sys:toggle_widget:{id}");
+                        let hover_t = self.hover_progress.get(&cmd).copied().unwrap_or(0.0);
+
+                        let fill = lerp_rgba(palette.button_bg, palette.button_hover_bg, hover_t);
+                        let border = lerp_rgba(palette.border, palette.accent, hover_t);
+                        self.draw_rounded_card(
+                            rx,
+                            ry,
+                            rw,
+                            row_h,
+                            self.manifest.style.button_radius.min(row_h * 0.5),
+                            scale_alpha(fill, opacity),
+                            scale_alpha(border, opacity),
+                            1.0,
+                        );
+                        self.draw_text(false, &truncate_str(name, 26), rx + 16.0, ry + 7.0, 15.0, scale_alpha(palette.text, opacity));
+                        let meta = format!("{kind}  •  {}", if connected { "Connected" } else { "Offline" });
+                        self.draw_text(false, &meta, rx + 16.0, ry + 26.0, 11.5, scale_alpha(if connected { palette.success } else { palette.muted }, opacity));
+
+                        if self.manifest.style.toggle_style == "pill" {
+                            let pill_w = 54.0;
+                            let pill_h = 30.0;
+                            let pill_x = rx + rw - pill_w - 12.0;
+                            let pill_y = ry + (row_h - pill_h) * 0.5;
+                            let pill_fill = if enabled { palette.success } else { [255, 255, 255, 48] };
+                            self.draw_rounded_card(pill_x, pill_y, pill_w, pill_h, pill_h * 0.5, scale_alpha(pill_fill, opacity), scale_alpha(palette.border, opacity), 0.8);
+                            let knob_cx = if enabled { pill_x + pill_w - 15.0 } else { pill_x + 15.0 };
+                            let kc = scale_alpha([255, 255, 255, 248], opacity);
+                            self.draw_circle(knob_cx, pill_y + pill_h * 0.5, 11.5, kc);
+                        } else {
+                            let pill_w = 72.0;
+                            let pill_h = 28.0;
+                            let pill_x = rx + rw - pill_w - 10.0;
+                            let pill_y = ry + (row_h - pill_h) * 0.5;
+                            let pill_fill = if enabled { with_alpha(palette.success, 70) } else { [51, 65, 85, 160] };
+                            let pill_border = if enabled { palette.success } else { palette.muted };
+                            self.draw_rounded_card(pill_x, pill_y, pill_w, pill_h, 14.0, scale_alpha(pill_fill, opacity), scale_alpha(pill_border, opacity), 1.2);
+                            self.draw_text(true, if enabled { "  ON" } else { " OFF" }, pill_x + 14.0, pill_y + 7.0, 13.0, scale_alpha(if enabled { palette.text } else { palette.muted }, opacity));
+                        }
+
+                        self.hit_rects.push(HitRect {
+                            x: rx,
+                            y: ry,
+                            w: rw,
+                            h: row_h,
+                            command: cmd,
+                        });
+                    }
+                }
+            }
+            SkinNode::SettingsPanel {
+                tab_position,
+                layout,
+                tab_style,
+                row_height,
+                tab_bg,
+                tab_active_bg,
+                row_bg,
+                ..
+            } => {
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    default_radius,
+                    scale_alpha(palette.surface, opacity),
+                    scale_alpha(palette.border, opacity),
+                    1.2,
+                );
+                let all_settings = store
+                    .get_value("_registry.settings")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+
+                let mut categories: Vec<String> = vec![
+                    "GENERAL".to_string(),
+                    "APPS".to_string(),
+                    "CATALOG".to_string(),
+                ];
+                for it in &all_settings {
+                    if let Some(sec) = it.get("section").and_then(Value::as_str) {
+                        if !categories.iter().any(|c| c == sec) {
+                            categories.push(sec.to_string());
+                        }
+                    }
+                }
+                if !categories.iter().any(|c| c == &self.active_settings_category) {
+                    self.active_settings_category = "GENERAL".to_string();
+                }
+
+                let tab_pos = tab_position.as_deref().unwrap_or("top");
+                let tab_st = tab_style.as_deref().unwrap_or("pill");
+                let tab_base_col = tab_bg
+                    .as_deref()
+                    .map(|h| parse_hex_rgba(h, palette.button_bg))
+                    .unwrap_or(palette.button_bg);
+                let tab_act_col = tab_active_bg
+                    .as_deref()
+                    .map(|h| parse_hex_rgba(h, with_alpha(palette.accent, 195)))
+                    .unwrap_or_else(|| with_alpha(palette.accent, 195));
+                let row_base_col = row_bg
+                    .as_deref()
+                    .map(|h| parse_hex_rgba(h, palette.button_bg))
+                    .unwrap_or(palette.button_bg);
+
+                // Compute content rect & draw category tabs according to `tab_position`.
+                let (content_x, content_y, content_w, content_h) = if tab_pos == "left" {
+                    let side_w = (w * 0.24).clamp(112.0, 152.0);
+                    let tab_h = 36.0;
+                    let tab_gap = 6.0;
+                    for (i, cat) in categories.iter().enumerate() {
+                        let tx = x + 12.0;
+                        let ty = y + 12.0 + (i as f32) * (tab_h + tab_gap);
+                        if ty + tab_h > y + h - 8.0 {
+                            break;
+                        }
+                        let cmd = format!("set_settings_cat:{cat}");
+                        let is_active = cat == &self.active_settings_category;
+                        let ht = self.hover_progress.get(&cmd).copied().unwrap_or(0.0);
+                        let (tfill, tborder) = if is_active {
+                            (tab_act_col, palette.accent)
+                        } else {
+                            (
+                                lerp_rgba(tab_base_col, palette.button_hover_bg, ht),
+                                lerp_rgba(palette.border, palette.accent, ht),
+                            )
+                        };
+                        let tr = match tab_st {
+                            "rect" => 8.0,
+                            "underline" => 6.0,
+                            _ => tab_h * 0.5,
+                        };
+                        self.draw_rounded_card(
+                            tx,
+                            ty,
+                            side_w,
+                            tab_h,
+                            tr,
+                            scale_alpha(tfill, opacity),
+                            scale_alpha(tborder, opacity),
+                            1.0 + 0.4 * ht,
+                        );
+                        let label_t = truncate_str(cat, 11);
+                        self.draw_text(
+                            true,
+                            &label_t,
+                            tx + 12.0,
+                            ty + 11.0,
+                            12.0,
+                            scale_alpha(palette.text, opacity),
+                        );
+                        self.hit_rects.push(HitRect {
+                            x: tx,
+                            y: ty,
+                            w: side_w,
+                            h: tab_h,
+                            command: cmd,
+                        });
+                    }
+                    let cx = x + 12.0 + side_w + 10.0;
+                    (cx, y + 12.0, (x + w - 12.0 - cx).max(120.0), (h - 24.0).max(48.0))
+                } else {
+                    let tab_h = 36.0;
+                    let tab_y = if tab_pos == "bottom" {
+                        y + h - tab_h - 10.0
+                    } else {
+                        y + 12.0
+                    };
+                    let tab_gap = 6.0;
+                    let inner_w = (w - 24.0).max(120.0);
+                    let tab_w = ((inner_w - tab_gap * (categories.len().saturating_sub(1) as f32))
+                        / categories.len().max(1) as f32)
+                        .clamp(76.0, 160.0);
+
+                    for (i, cat) in categories.iter().enumerate() {
+                        let tx = x + 12.0 + (i as f32) * (tab_w + tab_gap);
+                        if tx + tab_w > x + w - 8.0 {
+                            break;
+                        }
+                        let cmd = format!("set_settings_cat:{cat}");
+                        let is_active = cat == &self.active_settings_category;
+                        let ht = self.hover_progress.get(&cmd).copied().unwrap_or(0.0);
+                        let (tfill, tborder) = if tab_st == "underline" {
+                            (
+                                lerp_rgba([0, 0, 0, 0], palette.button_hover_bg, ht),
+                                if is_active { palette.accent } else { [0, 0, 0, 0] },
+                            )
+                        } else if is_active {
+                            (tab_act_col, palette.accent)
+                        } else {
+                            (
+                                lerp_rgba(tab_base_col, palette.button_hover_bg, ht),
+                                lerp_rgba(palette.border, palette.accent, ht),
+                            )
+                        };
+                        let tr = match tab_st {
+                            "rect" => 8.0,
+                            "underline" => 4.0,
+                            _ => tab_h * 0.5,
+                        };
+                        self.draw_rounded_card(
+                            tx,
+                            tab_y,
+                            tab_w,
+                            tab_h,
+                            tr,
+                            scale_alpha(tfill, opacity),
+                            scale_alpha(tborder, opacity),
+                            1.0 + 0.4 * ht,
+                        );
+                        let label_t = truncate_str(cat, 10);
+                        let tw = measure_text_width(&self.font_mono, &label_t, 12.0);
+                        self.draw_text(
+                            true,
+                            &label_t,
+                            tx + ((tab_w - tw) * 0.5).max(6.0),
+                            tab_y + 11.0,
+                            12.0,
+                            scale_alpha(if is_active && tab_st == "underline" { palette.accent } else { palette.text }, opacity),
+                        );
+                        self.hit_rects.push(HitRect {
+                            x: tx,
+                            y: tab_y,
+                            w: tab_w,
+                            h: tab_h,
+                            command: cmd,
+                        });
+                    }
+                    if tab_pos == "bottom" {
+                        (x + 12.0, y + 12.0, inner_w, (tab_y - y - 22.0).max(48.0))
+                    } else {
+                        let lt = tab_y + tab_h + 10.0;
+                        (x + 12.0, lt, inner_w, (y + h - lt - 10.0).max(48.0))
+                    }
+                };
+
+                let row_h = row_height.unwrap_or(46.0).clamp(36.0, 64.0);
+                let row_gap = 6.0;
+
+                if self.active_settings_category == "CATALOG" {
+                    // Top Updater + Release Notes card
+                    let upd_status = store
+                        .get_value("_updater.status")
+                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "v0.1.0".to_string());
+                    let upd_avail = store
+                        .get_value("_updater.available")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let release_notes = store
+                        .get_value("_updater.release_notes")
+                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    let cat_status = store
+                        .get_value("_registry.catalog_status")
+                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "Tap Refresh to browse".to_string());
+
+                    let banner_h = if release_notes.is_empty() { 48.0 } else { 78.0 };
+                    self.draw_rounded_card(
+                        content_x,
+                        content_y,
+                        content_w,
+                        banner_h,
+                        self.manifest.style.button_radius.min(18.0),
+                        scale_alpha(row_base_col, opacity),
+                        scale_alpha(if upd_avail { palette.accent } else { palette.border }, opacity),
+                        1.2,
+                    );
+                    self.draw_text(
+                        true,
+                        &format!("WRISTRIG  •  {upd_status}"),
+                        content_x + 12.0,
+                        content_y + 10.0,
+                        12.0,
+                        scale_alpha(if upd_avail { palette.accent } else { palette.text }, opacity),
+                    );
+                    self.draw_text(
+                        true,
+                        &truncate_str(&cat_status, 28),
+                        content_x + 12.0,
+                        content_y + 27.0,
+                        10.5,
+                        scale_alpha(palette.muted, opacity),
+                    );
+                    if !release_notes.is_empty() {
+                        let first_notes = release_notes
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("");
+                        self.draw_text(
+                            false,
+                            &truncate_str(first_notes, 54),
+                            content_x + 12.0,
+                            content_y + 48.0,
+                            12.0,
+                            scale_alpha(palette.text, opacity),
+                        );
+                    }
+
+                    // Action buttons on right of banner: Refresh / Check / Update
+                    let btn_h = 30.0;
+                    let btn_y = content_y + 9.0;
+                    let ref_w = 78.0;
+                    let ref_x = content_x + content_w - ref_w - 8.0;
+                    let chk_w = 72.0;
+                    let chk_x = ref_x - chk_w - 6.0;
+
+                    self.draw_rounded_card(ref_x, btn_y, ref_w, btn_h, 15.0, scale_alpha(palette.button_bg, opacity), scale_alpha(palette.border, opacity), 1.0);
+                    self.draw_text(true, "Refresh", ref_x + 12.0, btn_y + 9.0, 11.5, scale_alpha(palette.text, opacity));
+                    self.hit_rects.push(HitRect { x: ref_x, y: btn_y, w: ref_w, h: btn_h, command: "sys:refresh_catalog".into() });
+
+                    let (chk_cmd, chk_lbl, chk_fill) = if upd_avail {
+                        ("sys:apply_core_update", "Update!", with_alpha(palette.accent, 210))
+                    } else {
+                        ("sys:check_core_update", "Check", palette.button_bg)
+                    };
+                    self.draw_rounded_card(chk_x, btn_y, chk_w, btn_h, 15.0, scale_alpha(chk_fill, opacity), scale_alpha(palette.accent, opacity), 1.0);
+                    self.draw_text(true, chk_lbl, chk_x + 12.0, btn_y + 9.0, 11.5, scale_alpha(palette.text, opacity));
+                    self.hit_rects.push(HitRect { x: chk_x, y: btn_y, w: chk_w, h: btn_h, command: chk_cmd.into() });
+
+                    // Catalog items list below banner
+                    let list_y = content_y + banner_h + 8.0;
+                    let rem_h = (content_y + content_h - list_y).max(46.0);
+                    let items = store
+                        .get_value("_registry.catalog")
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                    let item_h = 52.0;
+                    let max_rows = (rem_h / (item_h + row_gap)).floor().max(1.0) as usize;
+                    let scroll = self.list_scroll.min(items.len().saturating_sub(max_rows));
+
+                    for (i, it) in items.iter().skip(scroll).take(max_rows).enumerate() {
+                        let ry = list_y + (i as f32) * (item_h + row_gap);
+                        let kind = it.get("kind").and_then(Value::as_str).unwrap_or("app");
+                        let id = it.get("id").and_then(Value::as_str).unwrap_or("");
+                        let name = it.get("name").and_then(Value::as_str).unwrap_or(id);
+                        let ver = it.get("version").and_then(Value::as_str).unwrap_or("1.0.0");
+                        let status = it.get("status").and_then(Value::as_str).unwrap_or("INSTALL");
+                        let notes = it
+                            .get("release_notes")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| it.get("description").and_then(Value::as_str))
+                            .unwrap_or("");
+
+                        self.draw_rounded_card(
+                            content_x,
+                            ry,
+                            content_w,
+                            item_h,
+                            self.manifest.style.button_radius.min(18.0),
+                            scale_alpha(row_base_col, opacity),
+                            scale_alpha(palette.border, opacity),
+                            1.0,
+                        );
+                        let header = format!("[{}] {}  v{}", kind.to_uppercase(), name, ver);
+                        self.draw_text(false, &truncate_str(&header, 32), content_x + 12.0, ry + 7.0, 14.0, scale_alpha(palette.text, opacity));
+                        self.draw_text(false, &truncate_str(notes, 46), content_x + 12.0, ry + 28.0, 11.5, scale_alpha(palette.muted, opacity));
+
+                        let inst_w = 88.0;
+                        let inst_h = 30.0;
+                        let inst_x = content_x + content_w - inst_w - 10.0;
+                        let inst_y = ry + (item_h - inst_h) * 0.5;
+                        let inst_fill = match status {
+                            "UPDATE" => with_alpha(palette.accent, 210),
+                            "INSTALLED" => with_alpha(palette.success, 140),
+                            _ => palette.button_bg,
+                        };
+                        self.draw_rounded_card(inst_x, inst_y, inst_w, inst_h, 15.0, scale_alpha(inst_fill, opacity), scale_alpha(palette.border, opacity), 1.0);
+                        let sw = measure_text_width(&self.font_mono, status, 11.0);
+                        self.draw_text(true, status, inst_x + ((inst_w - sw) * 0.5).max(4.0), inst_y + 9.0, 11.0, scale_alpha(palette.text, opacity));
+                        if status != "INSTALLED" {
+                            self.hit_rects.push(HitRect {
+                                x: inst_x,
+                                y: inst_y,
+                                w: inst_w,
+                                h: inst_h,
+                                command: format!("sys:install_catalog:{kind}:{id}"),
+                            });
+                        }
+                    }
+                } else if self.active_settings_category == "APPS" {
+                    let widgets = store
+                        .get_value("_registry.widgets")
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                    let max_rows = (content_h / (row_h + row_gap)).floor().max(1.0) as usize;
+                    let max_scroll = widgets.len().saturating_sub(max_rows);
+                    let scroll = self.list_scroll.min(max_scroll);
+
+                    for (i, it) in widgets.iter().skip(scroll).take(max_rows).enumerate() {
+                        let ry = content_y + (i as f32) * (row_h + row_gap);
+                        let rx = content_x;
+                        let rw = content_w;
+                        let wid = it.get("id").and_then(Value::as_str).unwrap_or("");
+                        let wname = it.get("name").and_then(Value::as_str).unwrap_or(wid);
+                        let kind = it.get("kind").and_then(Value::as_str).unwrap_or("WIDGET");
+                        let enabled = it.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                        let favorite = it.get("favorite").and_then(Value::as_bool).unwrap_or(false);
+                        let connected = store
+                            .get_value(&format!("{wid}._connected"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let cmd = format!("sys:toggle_widget:{wid}");
+                        let fav_cmd = format!("sys:toggle_favorite:{wid}");
+                        let ht = self.hover_progress.get(&cmd).copied().unwrap_or(0.0);
+
+                        self.draw_rounded_card(
+                            rx,
+                            ry,
+                            rw,
+                            row_h,
+                            self.manifest.style.button_radius.min(row_h * 0.5),
+                            scale_alpha(lerp_rgba(row_base_col, palette.button_hover_bg, ht), opacity),
+                            scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                            1.0 + 0.4 * ht,
+                        );
+                        self.draw_text(false, &truncate_str(wname, 20), rx + 14.0, ry + 7.0, 15.0, scale_alpha(palette.text, opacity));
+                        let status_line = format!("{kind}  •  {}", if connected { "Connected" } else { "Offline" });
+                        self.draw_text(true, &status_line, rx + 14.0, ry + 26.0, 10.5, scale_alpha(if connected { palette.success } else { palette.muted }, opacity));
+
+                        // Favorite star pin button (left of ON/OFF toggle)
+                        let fav_w = 36.0;
+                        let fav_h = 28.0;
+                        let pill_w = 54.0;
+                        let pill_h = 28.0;
+                        let pill_x = rx + rw - pill_w - 12.0;
+                        let fav_x = pill_x - fav_w - 8.0;
+                        let fav_y = ry + (row_h - fav_h) * 0.5;
+                        let fav_ht = self.hover_progress.get(&fav_cmd).copied().unwrap_or(0.0);
+                        let fav_fill = if favorite {
+                            with_alpha(palette.accent, 140)
+                        } else {
+                            lerp_rgba(palette.surface, palette.button_hover_bg, fav_ht)
+                        };
+                        self.draw_rounded_card(
+                            fav_x,
+                            fav_y,
+                            fav_w,
+                            fav_h,
+                            14.0,
+                            scale_alpha(fav_fill, opacity),
+                            scale_alpha(if favorite { palette.accent } else { palette.border }, opacity),
+                            1.0,
+                        );
+                        self.draw_text(
+                            false,
+                            if favorite { "★" } else { "☆" },
+                            fav_x + 10.0,
+                            fav_y + 5.0,
+                            16.0,
+                            scale_alpha(if favorite { [255, 224, 102, 255] } else { palette.muted }, opacity),
+                        );
+                        self.hit_rects.push(HitRect {
+                            x: fav_x,
+                            y: fav_y,
+                            w: fav_w,
+                            h: fav_h,
+                            command: fav_cmd,
+                        });
+
+                        let pill_y = ry + (row_h - pill_h) * 0.5;
+                        let track_fill = if enabled { palette.success } else { [120, 128, 142, 130] };
+                        self.draw_rounded_card(pill_x, pill_y, pill_w, pill_h, 14.0, scale_alpha(track_fill, opacity), [0, 0, 0, 0], 0.0);
+                        let knob_cx = if enabled { pill_x + pill_w - 15.0 } else { pill_x + 15.0 };
+                        self.draw_circle(knob_cx, pill_y + pill_h * 0.5, 11.5, scale_alpha([255, 255, 255, 248], opacity));
+
+                        self.hit_rects.push(HitRect {
+                            x: pill_x - 4.0,
+                            y: ry,
+                            w: pill_w + 16.0,
+                            h: row_h,
+                            command: cmd.clone(),
+                        });
+                        // Clicking the left label area also toggles enable
+                        self.hit_rects.push(HitRect {
+                            x: rx,
+                            y: ry,
+                            w: (fav_x - rx - 4.0).max(40.0),
+                            h: row_h,
+                            command: cmd,
+                        });
+                    }
+                } else {
+                    self.settings_dropdown_candidates.clear();
+                    if let Some((dd_label, dd_current, dd_options, _dd_prefix)) =
+                        self.settings_dropdown.clone()
+                    {
+                        // Dropdown selection view inside SettingsPanel
+                        let hdr_h = 38.0;
+                        self.draw_rounded_card(
+                            content_x,
+                            content_y,
+                            content_w,
+                            hdr_h,
+                            10.0,
+                            scale_alpha(with_alpha(palette.accent, 42), opacity),
+                            scale_alpha(palette.accent, opacity),
+                            1.1,
+                        );
+                        self.draw_text(
+                            false,
+                            &truncate_str(&dd_label, 24),
+                            content_x + 14.0,
+                            content_y + 10.0,
+                            15.5,
+                            scale_alpha(palette.text, opacity),
+                        );
+                        let close_w = 88.0;
+                        let close_h = 28.0;
+                        let close_x = content_x + content_w - close_w - 8.0;
+                        let close_y = content_y + (hdr_h - close_h) * 0.5;
+                        let close_cmd = "settings_dropdown_close";
+                        let close_ht = self.hover_progress.get(close_cmd).copied().unwrap_or(0.0);
+                        self.draw_rounded_card(
+                            close_x,
+                            close_y,
+                            close_w,
+                            close_h,
+                            close_h * 0.5,
+                            scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, close_ht), opacity),
+                            scale_alpha(lerp_rgba(palette.border, palette.accent, close_ht), opacity),
+                            1.0 + 0.4 * close_ht,
+                        );
+                        let back_w = measure_text_width(&self.font_ui, "✕ Back", 12.5);
+                        self.draw_text(
+                            false,
+                            "✕ Back",
+                            close_x + (close_w - back_w) * 0.5,
+                            close_y + 7.0,
+                            12.5,
+                            scale_alpha(palette.text, opacity),
+                        );
+                        self.hit_rects.push(HitRect {
+                            x: close_x,
+                            y: close_y,
+                            w: close_w,
+                            h: close_h,
+                            command: close_cmd.to_string(),
+                        });
+
+                        let list_y = content_y + hdr_h + 8.0;
+                        let list_h = (content_h - hdr_h - 8.0).max(40.0);
+                        let opt_h = 42.0;
+                        let opt_gap = 6.0;
+                        let max_opts = (list_h / (opt_h + opt_gap)).floor().max(1.0) as usize;
+                        let max_scroll = dd_options.len().saturating_sub(max_opts);
+                        let scroll = self.list_scroll.min(max_scroll);
+
+                        for (vi, (orig_idx, opt)) in dd_options
+                            .iter()
+                            .enumerate()
+                            .skip(scroll)
+                            .take(max_opts)
+                            .enumerate()
+                        {
+                            let oy = list_y + (vi as f32) * (opt_h + opt_gap);
+                            let pick_cmd = format!("settings_dropdown_pick:{orig_idx}");
+                            let ht = self.hover_progress.get(&pick_cmd).copied().unwrap_or(0.0);
+                            let is_selected = opt.eq_ignore_ascii_case(&dd_current)
+                                || dd_current.to_lowercase().starts_with(&opt.to_lowercase());
+                            let fill = if is_selected {
+                                lerp_rgba(with_alpha(palette.accent, 72), palette.button_hover_bg, ht * 0.5)
+                            } else {
+                                lerp_rgba(row_base_col, palette.button_hover_bg, ht)
+                            };
+                            let border = if is_selected {
+                                palette.accent
+                            } else {
+                                lerp_rgba(palette.border, palette.accent, ht)
+                            };
+                            self.draw_rounded_card(
+                                content_x,
+                                oy,
+                                content_w,
+                                opt_h,
+                                self.manifest.style.button_radius.min(opt_h * 0.5),
+                                scale_alpha(fill, opacity),
+                                scale_alpha(border, opacity),
+                                if is_selected { 1.5 } else { 1.0 + 0.4 * ht },
+                            );
+                            let prefix_mark = if is_selected { "✓  " } else { "    " };
+                            self.draw_text(
+                                false,
+                                &truncate_str(&format!("{prefix_mark}{opt}"), 32),
+                                content_x + 14.0,
+                                oy + (opt_h - 16.0) * 0.5,
+                                15.0,
+                                scale_alpha(palette.text, opacity),
+                            );
+                            self.hit_rects.push(HitRect {
+                                x: content_x,
+                                y: oy,
+                                w: content_w,
+                                h: opt_h,
+                                command: pick_cmd,
+                            });
+                        }
+                    } else {
+                        let filtered: Vec<&Value> = all_settings
+                            .iter()
+                            .filter(|it| {
+                                it.get("section").and_then(Value::as_str)
+                                    == Some(self.active_settings_category.as_str())
+                            })
+                            .collect();
+                        let cols = if layout.as_deref() == Some("grid") && content_w >= 420.0 {
+                            2usize
+                        } else {
+                            1usize
+                        };
+                        let max_rows = (content_h / (row_h + row_gap)).floor().max(1.0) as usize;
+                        let per_view = max_rows * cols;
+                        let max_scroll = filtered.len().saturating_sub(per_view);
+                        let scroll = self.list_scroll.min(max_scroll);
+                        let cell_w = if cols == 2 {
+                            (content_w - row_gap) * 0.5
+                        } else {
+                            content_w
+                        };
+
+                        for (i, it) in filtered.iter().skip(scroll).take(per_view).enumerate() {
+                            let col_i = i % cols;
+                            let row_i = i / cols;
+                            let ry = content_y + (row_i as f32) * (row_h + row_gap);
+                            let rx = content_x + (col_i as f32) * (cell_w + row_gap);
+                            let rw = cell_w;
+
+                            let label = it.get("label").and_then(Value::as_str).unwrap_or("");
+                            let value = it.get("value").and_then(Value::as_str).unwrap_or("--");
+                            let control = it.get("control").and_then(Value::as_str).unwrap_or("cycle");
+                            let options: Vec<String> = it
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let select_prefix = it
+                                .get("select_cmd_prefix")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+
+                            self.draw_rounded_card(
+                                rx,
+                                ry,
+                                rw,
+                                row_h,
+                                self.manifest.style.button_radius.min(row_h * 0.5),
+                                scale_alpha(row_base_col, opacity),
+                                scale_alpha(palette.border, opacity),
+                                1.0,
+                            );
+
+                            self.draw_text(
+                                false,
+                                &truncate_str(label, if cols == 2 { 13 } else { 22 }),
+                                rx + 12.0,
+                                ry + (row_h - 16.0) * 0.5,
+                                if cols == 2 { 13.5 } else { 15.5 },
+                                scale_alpha(palette.text, opacity),
+                            );
+
+                            if control == "step" {
+                                let btn_w = 42.0;
+                                let btn_h = 32.0;
+                                let btn_y = ry + (row_h - btn_h) * 0.5;
+                                let inc_x = rx + rw - btn_w - 8.0;
+                                let val_w = 74.0;
+                                let val_x = inc_x - val_w - 4.0;
+                                let dec_x = val_x - btn_w - 4.0;
+
+                                if let Some(dec_cmd) = it.get("dec_cmd").and_then(Value::as_str) {
+                                    let ht = self.hover_progress.get(dec_cmd).copied().unwrap_or(0.0);
+                                    self.draw_rounded_card(
+                                        dec_x,
+                                        btn_y,
+                                        btn_w,
+                                        btn_h,
+                                        btn_h * 0.5,
+                                        scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, ht), opacity),
+                                        scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                                        1.0 + 0.4 * ht,
+                                    );
+                                    self.draw_text(false, "-", dec_x + 17.0, btn_y + 6.0, 18.0, scale_alpha(palette.text, opacity));
+                                    self.hit_rects.push(HitRect {
+                                        x: dec_x,
+                                        y: btn_y,
+                                        w: btn_w,
+                                        h: btn_h,
+                                        command: dec_cmd.to_string(),
+                                    });
+                                }
+
+                                let vw = measure_text_width(&self.font_mono, value, 13.5);
+                                self.draw_text(
+                                    true,
+                                    value,
+                                    val_x + ((val_w - vw) * 0.5).max(0.0),
+                                    ry + 15.0,
+                                    13.5,
+                                    scale_alpha(palette.text, opacity),
+                                );
+
+                                if let Some(inc_cmd) = it.get("inc_cmd").and_then(Value::as_str) {
+                                    let ht = self.hover_progress.get(inc_cmd).copied().unwrap_or(0.0);
+                                    self.draw_rounded_card(
+                                        inc_x,
+                                        btn_y,
+                                        btn_w,
+                                        btn_h,
+                                        btn_h * 0.5,
+                                        scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, ht), opacity),
+                                        scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                                        1.0 + 0.4 * ht,
+                                    );
+                                    self.draw_text(false, "+", inc_x + 15.0, btn_y + 6.0, 18.0, scale_alpha(palette.text, opacity));
+                                    self.hit_rects.push(HitRect {
+                                        x: inc_x,
+                                        y: btn_y,
+                                        w: btn_w,
+                                        h: btn_h,
+                                        command: inc_cmd.to_string(),
+                                    });
+                                }
+                            } else if !options.is_empty() && select_prefix.is_some() {
+                                let cand_idx = self.settings_dropdown_candidates.len();
+                                self.settings_dropdown_candidates.push((
+                                    label.to_string(),
+                                    value.to_string(),
+                                    options,
+                                    select_prefix.unwrap_or_default(),
+                                ));
+                                let open_cmd = format!("settings_dropdown_open:{cand_idx}");
+                                let pill_w = 172.0_f32.min((rw * 0.52).max(110.0));
+                                let pill_h = 32.0;
+                                let pill_x = rx + rw - pill_w - 8.0;
+                                let pill_y = ry + (row_h - pill_h) * 0.5;
+                                let ht = self.hover_progress.get(&open_cmd).copied().unwrap_or(0.0);
+                                self.draw_rounded_card(
+                                    pill_x,
+                                    pill_y,
+                                    pill_w,
+                                    pill_h,
+                                    10.0,
+                                    scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, ht), opacity),
+                                    scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                                    1.1 + 0.4 * ht,
+                                );
+                                let val_t = truncate_str(value, 14);
+                                self.draw_text(
+                                    true,
+                                    &val_t,
+                                    pill_x + 12.0,
+                                    pill_y + 9.0,
+                                    13.0,
+                                    scale_alpha(palette.text, opacity),
+                                );
+                                self.draw_text(
+                                    false,
+                                    "▾",
+                                    pill_x + pill_w - 20.0,
+                                    pill_y + 7.0,
+                                    14.0,
+                                    scale_alpha(palette.muted, opacity),
+                                );
+                                self.hit_rects.push(HitRect {
+                                    x: pill_x,
+                                    y: pill_y,
+                                    w: pill_w,
+                                    h: pill_h,
+                                    command: open_cmd,
+                                });
+                            } else if let Some(cmd) = it.get("action_cmd").and_then(Value::as_str) {
+                                let pill_w = 156.0;
+                                let pill_h = 32.0;
+                                let pill_x = rx + rw - pill_w - 8.0;
+                                let pill_y = ry + (row_h - pill_h) * 0.5;
+                                let ht = self.hover_progress.get(cmd).copied().unwrap_or(0.0);
+                                self.draw_rounded_card(
+                                    pill_x,
+                                    pill_y,
+                                    pill_w,
+                                    pill_h,
+                                    pill_h * 0.5,
+                                    scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, ht), opacity),
+                                    scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                                    1.1 + 0.4 * ht,
+                                );
+                                let val_t = truncate_str(value, 16);
+                                let vw = measure_text_width(&self.font_mono, &val_t, 13.0);
+                                self.draw_text(
+                                    true,
+                                    &val_t,
+                                    pill_x + ((pill_w - vw) * 0.5).max(8.0),
+                                    pill_y + 9.0,
+                                    13.0,
+                                    scale_alpha(palette.text, opacity),
+                                );
+                                self.hit_rects.push(HitRect {
+                                    x: pill_x,
+                                    y: pill_y,
+                                    w: pill_w,
+                                    h: pill_h,
+                                    command: cmd.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            SkinNode::Surface {
+                shm_name,
+                widget_id,
+                target,
+                empty_text,
+                ..
+            } => {
+                self.surface_names.push(shm_name.clone());
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    14.0,
+                    scale_alpha([10, 14, 22, 235], opacity),
+                    scale_alpha(palette.border, opacity),
+                    1.2,
+                );
+                let pad = 4.0;
+                let inner_x = x + pad;
+                let inner_y = y + pad;
+                let inner_w = (w - pad * 2.0).max(16.0);
+                let inner_h = (h - pad * 2.0).max(16.0);
+
+                let drawn_rect = self.surfaces.with_frame(shm_name, |fw, fh, rgba| {
+                    let src_aspect = fw as f32 / fh.max(1) as f32;
+                    let dst_aspect = inner_w / inner_h;
+                    let (draw_w, draw_h) = if src_aspect > dst_aspect {
+                        (inner_w, inner_w / src_aspect)
+                    } else {
+                        (inner_h * src_aspect, inner_h)
+                    };
+                    let draw_x = inner_x + (inner_w - draw_w) * 0.5;
+                    let draw_y = inner_y + (inner_h - draw_h) * 0.5;
+
+                    blit_rgba_scaled(
+                        &mut self.pixmap,
+                        rgba,
+                        fw,
+                        fh,
+                        draw_x,
+                        draw_y,
+                        draw_w,
+                        draw_h,
+                        opacity,
+                    );
+                    (draw_x, draw_y, draw_w, draw_h)
+                });
+
+                if let Some((draw_x, draw_y, draw_w, draw_h)) = drawn_rect {
+                    if let Some(wid) = widget_id {
+                        self.surface_rects.push(SurfaceHitRect {
+                            x: draw_x,
+                            y: draw_y,
+                            w: draw_w,
+                            h: draw_h,
+                            widget_id: wid.clone(),
+                            target: target.clone().unwrap_or_else(|| shm_name.clone()),
+                        });
+                    }
+                } else {
+                    let msg = empty_text
+                        .as_deref()
+                        .unwrap_or("Waiting for video/window stream...");
+                    let tw = measure_text_width(&self.font_ui, msg, 15.0);
+                    self.draw_text(false,
+                        msg,
+                        x + ((w - tw) * 0.5).max(12.0),
+                        y + (h - 18.0) * 0.5,
+                        15.0,
+                        scale_alpha(palette.muted, opacity),
+                    );
+                }
+            }
+            SkinNode::Badge {
+                text, color, dot, ..
+            } => {
+                let expanded = store.render_template(text);
+                let col = resolve_color(color.as_deref().unwrap_or("accent"), palette);
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    h * 0.5,
+                    scale_alpha(with_alpha(col, 42), opacity),
+                    scale_alpha(with_alpha(col, 170), opacity),
+                    1.1,
+                );
+                let mut tx = x + 10.0;
+                if *dot {
+                    self.draw_circle(x + 12.0, y + h * 0.5, 4.0, scale_alpha(col, opacity));
+                    tx = x + 22.0;
+                }
+                let tw = measure_text_width(&self.font_ui, &expanded, 12.0);
+                let draw_x = if *dot {
+                    tx
+                } else {
+                    x + ((w - tw) * 0.5).max(6.0)
+                };
+                self.draw_text(
+                    false,
+                    &expanded,
+                    draw_x,
+                    y + (h - 13.0) * 0.5,
+                    12.0,
+                    scale_alpha(palette.text, opacity),
+                );
+            }
+            SkinNode::Divider {
+                orientation,
+                label,
+                color,
+                ..
+            } => {
+                let col = scale_alpha(
+                    color
+                        .as_deref()
+                        .map(|c| resolve_color(c, palette))
+                        .unwrap_or(palette.border),
+                    opacity,
+                );
+                if orientation.as_deref() == Some("vertical") {
+                    self.draw_rounded_card(x + w * 0.5 - 0.5, y + 2.0, 1.2, (h - 4.0).max(2.0), 0.5, col, [0, 0, 0, 0], 0.0);
+                } else if let Some(lbl) = label {
+                    let expanded = store.render_template(lbl);
+                    let tw = measure_text_width(&self.font_ui, &expanded, 11.5);
+                    let cy = y + h * 0.5;
+                    let side_w = ((w - tw - 18.0) * 0.5).max(4.0);
+                    self.draw_rounded_card(x, cy - 0.5, side_w, 1.2, 0.5, col, [0, 0, 0, 0], 0.0);
+                    self.draw_text(
+                        false,
+                        &expanded,
+                        x + side_w + 9.0,
+                        y + (h - 12.5) * 0.5,
+                        11.5,
+                        scale_alpha(palette.muted, opacity),
+                    );
+                    self.draw_rounded_card(x + side_w + tw + 18.0, cy - 0.5, side_w, 1.2, 0.5, col, [0, 0, 0, 0], 0.0);
+                } else {
+                    self.draw_rounded_card(x, y + h * 0.5 - 0.5, w, 1.2, 0.5, col, [0, 0, 0, 0], 0.0);
+                }
+            }
+            SkinNode::Switch {
+                label,
+                value_key,
+                on_click,
+                ..
+            } => {
+                let on = store
+                    .get_value(value_key)
+                    .map(value_is_truthy)
+                    .unwrap_or(false);
+                let ht = self.hover_progress.get(on_click).copied().unwrap_or(0.0);
+                let track_w = 50.0;
+                let track_h = 26.0;
+                let track_x = x + w - track_w - 4.0;
+                let track_y = y + (h - track_h) * 0.5;
+                if let Some(lbl) = label {
+                    let expanded = store.render_template(lbl);
+                    self.draw_text(
+                        false,
+                        &expanded,
+                        x + 6.0,
+                        y + (h - 15.0) * 0.5,
+                        14.5,
+                        scale_alpha(palette.text, opacity),
+                    );
+                }
+                let track_fill = if on {
+                    palette.accent
+                } else {
+                    lerp_rgba([120, 130, 148, 135], palette.button_hover_bg, ht)
+                };
+                self.draw_rounded_card(
+                    track_x,
+                    track_y,
+                    track_w,
+                    track_h,
+                    track_h * 0.5,
+                    scale_alpha(track_fill, opacity),
+                    scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                    1.0,
+                );
+                let knob_cx = if on {
+                    track_x + track_w - 13.0
+                } else {
+                    track_x + 13.0
+                };
+                self.draw_circle(
+                    knob_cx,
+                    track_y + track_h * 0.5,
+                    10.0,
+                    scale_alpha([255, 255, 255, 248], opacity),
+                );
+                self.hit_rects.push(HitRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    command: on_click.clone(),
+                });
+            }
+            SkinNode::Tabs { items, style, .. } => {
+                if !items.is_empty() {
+                    let is_underline = style.as_deref() == Some("underline");
+                    let gap = 6.0;
+                    let n = items.len() as f32;
+                    let pad = if is_underline { 0.0 } else { 4.0 };
+                    if !is_underline {
+                        self.draw_rounded_card(
+                            x,
+                            y,
+                            w,
+                            h,
+                            h * 0.5,
+                            scale_alpha(palette.surface, opacity),
+                            scale_alpha(palette.border, opacity),
+                            1.0,
+                        );
+                    }
+                    let inner_w = (w - pad * 2.0 - gap * (n - 1.0)).max(16.0);
+                    let tab_w = inner_w / n;
+                    let tab_h = (h - pad * 2.0).max(20.0);
+                    for (i, tab) in items.iter().enumerate() {
+                        let tx = x + pad + (i as f32) * (tab_w + gap);
+                        let ty = y + pad;
+                        let is_active = tab.state.as_deref() == Some(self.active_state.as_str());
+                        let cmd = tab
+                            .on_click
+                            .clone()
+                            .or_else(|| tab.state.as_ref().map(|s| format!("set_state:{s}")))
+                            .unwrap_or_default();
+                        let ht = self.hover_progress.get(&cmd).copied().unwrap_or(0.0);
+                        if is_underline {
+                            if is_active {
+                                self.draw_rounded_card(
+                                    tx + 6.0,
+                                    ty + tab_h - 3.0,
+                                    (tab_w - 12.0).max(8.0),
+                                    3.0,
+                                    1.5,
+                                    scale_alpha(palette.accent, opacity),
+                                    [0, 0, 0, 0],
+                                    0.0,
+                                );
+                            }
+                        } else if is_active || ht > 0.01 {
+                            let fill = if is_active {
+                                with_alpha(palette.accent, 210)
+                            } else {
+                                with_alpha(palette.button_hover_bg, (ht * 160.0) as u8)
+                            };
+                            self.draw_rounded_card(
+                                tx,
+                                ty,
+                                tab_w,
+                                tab_h,
+                                tab_h * 0.5,
+                                scale_alpha(fill, opacity),
+                                [0, 0, 0, 0],
+                                0.0,
+                            );
+                        }
+                        let lbl = store.render_template(&tab.label);
+                        let tw = measure_text_width(&self.font_ui, &lbl, 13.5);
+                        self.draw_text(
+                            false,
+                            &lbl,
+                            tx + ((tab_w - tw) * 0.5).max(4.0),
+                            ty + (tab_h - 14.5) * 0.5,
+                            13.5,
+                            scale_alpha(if is_active { palette.text } else { palette.muted }, opacity),
+                        );
+                        if !cmd.is_empty() {
+                            self.hit_rects.push(HitRect {
+                                x: tx,
+                                y: ty,
+                                w: tab_w,
+                                h: tab_h,
+                                command: cmd,
+                            });
+                        }
+                    }
+                }
+            }
+            SkinNode::Slider {
+                value_key,
+                min,
+                max,
+                label,
+                color,
+                on_change,
+                ..
+            } => {
+                let raw = store.get_f32(value_key).unwrap_or(*min);
+                let span = (*max - *min).max(0.0001);
+                let frac = ((raw - *min) / span).clamp(0.0, 1.0);
+                let col = resolve_color(color.as_deref().unwrap_or("accent"), palette);
+                let label_w = if let Some(lbl) = label {
+                    let expanded = store.render_template(lbl);
+                    self.draw_text(
+                        false,
+                        &expanded,
+                        x + 4.0,
+                        y + (h - 14.0) * 0.5,
+                        13.5,
+                        scale_alpha(palette.text, opacity),
+                    );
+                    (measure_text_width(&self.font_ui, &expanded, 13.5) + 16.0).min(w * 0.42)
+                } else {
+                    0.0
+                };
+                let val_txt = format!("{:.0}", raw);
+                let val_w = 42.0;
+                let track_x = x + label_w + 6.0;
+                let track_w = (w - label_w - val_w - 14.0).max(40.0);
+                let track_h = 8.0;
+                let track_y = y + (h - track_h) * 0.5;
+                self.draw_rounded_card(
+                    track_x,
+                    track_y,
+                    track_w,
+                    track_h,
+                    4.0,
+                    scale_alpha([148, 163, 184, 70], opacity),
+                    [0, 0, 0, 0],
+                    0.0,
+                );
+                self.draw_rounded_card(
+                    track_x,
+                    track_y,
+                    (track_w * frac).max(8.0),
+                    track_h,
+                    4.0,
+                    scale_alpha(col, opacity),
+                    [0, 0, 0, 0],
+                    0.0,
+                );
+                let knob_cx = track_x + track_w * frac;
+                self.draw_circle(
+                    knob_cx,
+                    y + h * 0.5,
+                    10.0,
+                    scale_alpha([255, 255, 255, 248], opacity),
+                );
+                self.draw_text(
+                    true,
+                    &val_txt,
+                    x + w - val_w + 4.0,
+                    y + (h - 13.0) * 0.5,
+                    12.5,
+                    scale_alpha(palette.muted, opacity),
+                );
+                self.slider_rects.push(SliderHitRect {
+                    x: track_x - 8.0,
+                    y,
+                    w: track_w + 16.0,
+                    h,
+                    min: *min,
+                    max: *max,
+                    on_change: on_change.clone(),
+                });
+            }
+            SkinNode::Dropdown {
+                label,
+                value_key,
+                options,
+                items_key,
+                on_select,
+                ..
+            } => {
+                let current_val = store
+                    .get_value(value_key)
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "--".to_string());
+                let resolved_opts: Vec<String> = if !options.is_empty() {
+                    options.clone()
+                } else if let Some(ik) = items_key {
+                    store
+                        .get_value(ik)
+                        .and_then(|v| v.as_array().cloned())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|it| {
+                                    it.as_str()
+                                        .map(str::to_string)
+                                        .or_else(|| it.get("title").and_then(Value::as_str).map(str::to_string))
+                                        .or_else(|| it.get("label").and_then(Value::as_str).map(str::to_string))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let cand_idx = self.node_dropdown_candidates.len();
+                let dd_title = label
+                    .as_deref()
+                    .map(|l| store.render_template(l))
+                    .unwrap_or_else(|| "Select".to_string());
+                self.node_dropdown_candidates.push((
+                    x,
+                    y + h,
+                    w,
+                    dd_title,
+                    current_val.clone(),
+                    resolved_opts,
+                    on_select.clone(),
+                ));
+                let open_cmd = format!("node_dropdown_open:{cand_idx}");
+                let ht = self.hover_progress.get(&open_cmd).copied().unwrap_or(0.0);
+                self.draw_rounded_card(
+                    x,
+                    y,
+                    w,
+                    h,
+                    10.0,
+                    scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, ht), opacity),
+                    scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
+                    1.1 + 0.4 * ht,
+                );
+                let disp = truncate_str(&current_val, ((w / 10.0) as usize).max(8));
+                self.draw_text(
+                    false,
+                    &disp,
+                    x + 12.0,
+                    y + (h - 14.5) * 0.5,
+                    14.0,
+                    scale_alpha(palette.text, opacity),
+                );
+                self.draw_text(
+                    false,
+                    "▾",
+                    x + w - 22.0,
+                    y + (h - 15.0) * 0.5,
+                    14.5,
+                    scale_alpha(palette.muted, opacity),
+                );
+                self.hit_rects.push(HitRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    command: open_cmd,
+                });
+            }
+        }
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<&HitRect> {
+        self.hit_rects
+            .iter()
+            .rev()
+            .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+    }
+
+    /// Draw an app/widget icon with full Theme ownership:
+    /// 1. Optional theme badge container (`icon_style`: `"soft"` / `"circle"` / `"squircle"`).
+    /// 2. Theme override in `manifest.icons[app_id | icon_name]` (PNG path or custom glyph).
+    /// 3. Auto-discovered `themes/<theme>/icons/<app_id>.png`.
+    /// 4. App's bundled `icon.png` (`app_icon_path`).
+    /// 5. Fallback vector icon tinted with `manifest.icon_color` (or `default_tint`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_themed_icon(
+        &mut self,
+        app_id: &str,
+        fallback_name: &str,
+        app_icon_path: Option<&str>,
+        x: f32,
+        y: f32,
+        size: f32,
+        default_tint: [u8; 4],
+        palette: &Palette,
+        opacity: f32,
+    ) {
+        let tint = self
+            .manifest
+            .icon_color
+            .as_deref()
+            .map(|c| resolve_color(c, palette))
+            .unwrap_or(default_tint);
+
+        let mut pad = 0.0_f32;
+        match self.manifest.icon_style.as_deref() {
+            Some("soft") | Some("squircle") => {
+                pad = 4.0;
+                self.draw_rounded_card(
+                    x - pad,
+                    y - pad,
+                    size + pad * 2.0,
+                    size + pad * 2.0,
+                    (size + pad * 2.0) * 0.28,
+                    scale_alpha(with_alpha(tint, 34), opacity),
+                    scale_alpha(with_alpha(tint, 90), opacity),
+                    1.0,
+                );
+            }
+            Some("circle") => {
+                pad = 4.0;
+                let r = (size + pad * 2.0) * 0.5;
+                self.draw_rounded_card(
+                    x - pad,
+                    y - pad,
+                    size + pad * 2.0,
+                    size + pad * 2.0,
+                    r,
+                    scale_alpha(with_alpha(tint, 34), opacity),
+                    scale_alpha(with_alpha(tint, 90), opacity),
+                    1.0,
+                );
+            }
+            _ => {}
+        }
+        let _ = pad;
+
+        // 1. Explicit theme `icons` override map
+        if let Some(ov) = self
+            .manifest
+            .icons
+            .get(app_id)
+            .or_else(|| self.manifest.icons.get(fallback_name))
+            .cloned()
+        {
+            let lower = ov.to_ascii_lowercase();
+            if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".webp") {
+                let resolved = self
+                    .theme_dir
+                    .as_ref()
+                    .map(|d| d.join(&ov).to_string_lossy().to_string())
+                    .unwrap_or(ov);
+                if self.gpu_mode {
+                    self.draw_cmds.push(UiDrawCmd::Image {
+                        path: resolved,
+                        x,
+                        y,
+                        w: size,
+                        h: size,
+                        opacity,
+                    });
+                }
+                return;
+            } else {
+                let fsz = (size * 0.72).clamp(11.0, 22.0);
+                let tw = measure_text_width(&self.font_ui, &ov, fsz);
+                self.draw_text(
+                    false,
+                    &ov,
+                    x + (size - tw) * 0.5,
+                    y + (size - fsz) * 0.45,
+                    fsz,
+                    scale_alpha(tint, opacity),
+                );
+                return;
+            }
+        }
+
+        // 2. Auto-discovered theme icon file: `themes/<theme>/icons/<app_id>.png`
+        if let Some(ref tdir) = self.theme_dir {
+            let candidate = tdir.join("icons").join(format!("{app_id}.png"));
+            if candidate.is_file() {
+                if self.gpu_mode {
+                    self.draw_cmds.push(UiDrawCmd::Image {
+                        path: candidate.to_string_lossy().to_string(),
+                        x,
+                        y,
+                        w: size,
+                        h: size,
+                        opacity,
+                    });
+                }
+                return;
+            }
+        }
+
+        // 3. App-bundled icon.png
+        if let Some(ipath) = app_icon_path {
+            if self.gpu_mode {
+                self.draw_cmds.push(UiDrawCmd::Image {
+                    path: ipath.to_string(),
+                    x,
+                    y,
+                    w: size,
+                    h: size,
+                    opacity,
+                });
+            }
+            return;
+        }
+
+        // 4. Built-in vector fallback tinted by theme
+        if self.gpu_mode {
+            self.draw_cmds.push(UiDrawCmd::Icon {
+                name: fallback_name.to_string(),
+                x,
+                y: y + 1.0,
+                size: (size - 4.0).max(14.0),
+                rgba: scale_alpha(tint, opacity),
+            });
+        }
+    }
+
+    fn resolve_palette(&self) -> Palette {
+        let style = &self.manifest.style;
+        let theme = self.manifest.themes.get(&self.active_theme);
+        let accent = theme
+            .map(|t| parse_hex_rgba(&t.accent, [34, 211, 238, 255]))
+            .unwrap_or([34, 211, 238, 255]);
+        let border = style
+            .border_color
+            .as_deref()
+            .map(|h| parse_hex_rgba(h, with_alpha(accent, 115)))
+            .unwrap_or_else(|| with_alpha(accent, 115));
+
+        Palette {
+            bg: parse_hex_rgba(&style.bg_color, [9, 14, 24, 220]),
+            surface: parse_hex_rgba(&style.surface_color, [15, 23, 42, 212]),
+            accent,
+            border,
+            button_bg: parse_hex_rgba(&style.button_bg, [15, 23, 42, 185]),
+            button_hover_bg: parse_hex_rgba(&style.button_hover_bg, with_alpha(accent, 48)),
+            text: parse_hex_rgba(&style.text_color, [236, 254, 255, 255]),
+            muted: parse_hex_rgba(&style.muted_color, [148, 163, 184, 255]),
+            success: parse_hex_rgba(&style.success_color, [52, 211, 153, 255]),
+            danger: parse_hex_rgba(&style.danger_color, [248, 113, 113, 255]),
+        }
+    }
+
+    /// Draw a filled circle via GPU command list or CPU pixmap fallback.
+    fn draw_circle(&mut self, cx: f32, cy: f32, r: f32, fill_rgba: [u8; 4]) {
+        if self.gpu_mode {
+            self.draw_cmds.push(UiDrawCmd::Circle {
+                cx,
+                cy,
+                r,
+                fill_rgba,
+            });
+            return;
+        }
+        if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.set_color_rgba8(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
+            self.pixmap
+                .fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    /// Draw text via GPU DirectWrite command list or CPU ab_glyph fallback.
+    fn draw_text(
+        &mut self,
+        mono: bool,
+        text: &str,
+        start_x: f32,
+        top_y: f32,
+        px_size: f32,
+        rgba: [u8; 4],
+    ) {
+        if self.gpu_mode {
+            self.draw_cmds.push(UiDrawCmd::Text {
+                text: text.to_string(),
+                x: start_x,
+                y: top_y,
+                size: px_size,
+                mono,
+                rgba,
+            });
+            return;
+        }
+        let font = if mono { &self.font_mono } else { &self.font_ui };
+        draw_text_on_pixmap(&mut self.pixmap, font, text, start_x, top_y, px_size, rgba);
+    }
+
+    /// Draw a multi-layered soft drop shadow behind floating cards/modals.
+    fn draw_soft_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, opacity: f32) {
+        if self.pixmap.width() > 1100 {
+            return;
+        }
+        if self.gpu_mode {
+            self.draw_cmds.push(UiDrawCmd::SoftShadow {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                opacity,
+            });
+            return;
+        }
+        let layers = [
+            (14.0, 10.0, 22u8),
+            (8.0, 6.0, 34u8),
+            (3.0, 3.0, 48u8),
+        ];
+        for (spread, offset_y, alpha) in layers {
+            let c = scale_alpha([0, 0, 0, alpha], opacity);
+            if c[3] == 0 {
+                continue;
+            }
+            if let Some(path) = rounded_rect_path(
+                x - spread,
+                y - spread * 0.5 + offset_y,
+                w + spread * 2.0,
+                h + spread * 1.5,
+                radius + spread * 0.6,
+            ) {
+                let mut paint = Paint::default();
+                paint.anti_alias = true;
+                paint.set_color_rgba8(c[0], c[1], c[2], c[3]);
+                self.pixmap
+                    .fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rounded_card(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill_rgba: [u8; 4],
+        stroke_rgba: [u8; 4],
+        stroke_width: f32,
+    ) {
+        if self.gpu_mode {
+            self.draw_cmds.push(UiDrawCmd::RoundedCard {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                fill_rgba,
+                stroke_rgba,
+                stroke_width,
+                sheen: self.manifest.style.glass_sheen,
+            });
+            return;
+        }
+        let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
+            return;
+        };
+        let use_sheen = self.manifest.style.glass_sheen;
+
+        if fill_rgba[3] > 0 {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            let bot_c = Color::from_rgba8(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
+            if use_sheen {
+                let top_c = Color::from_rgba8(
+                    fill_rgba[0].saturating_add(20),
+                    fill_rgba[1].saturating_add(20),
+                    fill_rgba[2].saturating_add(22),
+                    fill_rgba[3].saturating_add(10),
+                );
+                if let Some(grad) = LinearGradient::new(
+                    Point::from_xy(x, y),
+                    Point::from_xy(x, y + h),
+                    vec![GradientStop::new(0.0, top_c), GradientStop::new(1.0, bot_c)],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    paint.shader = grad;
+                } else {
+                    paint.set_color(bot_c);
+                }
+            } else {
+                paint.set_color(bot_c);
+            }
+            self.pixmap
+                .fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        if stroke_width > 0.0 && stroke_rgba[3] > 0 {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            let solid = Color::from_rgba8(stroke_rgba[0], stroke_rgba[1], stroke_rgba[2], stroke_rgba[3]);
+            if use_sheen {
+                let rim_top = Color::from_rgba8(
+                    stroke_rgba[0],
+                    stroke_rgba[1],
+                    stroke_rgba[2],
+                    stroke_rgba[3].saturating_add(36),
+                );
+                let rim_bot = Color::from_rgba8(
+                    stroke_rgba[0],
+                    stroke_rgba[1],
+                    stroke_rgba[2],
+                    stroke_rgba[3] / 2,
+                );
+                if let Some(grad) = LinearGradient::new(
+                    Point::from_xy(x, y),
+                    Point::from_xy(x, y + h),
+                    vec![GradientStop::new(0.0, rim_top), GradientStop::new(1.0, rim_bot)],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    paint.shader = grad;
+                } else {
+                    paint.set_color(solid);
+                }
+            } else {
+                paint.set_color(solid);
+            }
+            let stroke = Stroke {
+                width: stroke_width,
+                ..Stroke::default()
+            };
+            self.pixmap
+                .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+struct BuiltNode {
+    taffy_id: NodeId,
+    node: SkinNode,
+    children_indices: Vec<usize>,
+    in_state_switch: bool,
+}
+
+struct Palette {
+    bg: [u8; 4],
+    surface: [u8; 4],
+    accent: [u8; 4],
+    border: [u8; 4],
+    button_bg: [u8; 4],
+    button_hover_bg: [u8; 4],
+    text: [u8; 4],
+    muted: [u8; 4],
+    success: [u8; 4],
+    danger: [u8; 4],
+}
+
+fn apply_box_props(s: &mut Style, p: &BoxProps) {
+    if let Some(w) = p.w {
+        s.size.width = length(w);
+    }
+    if let Some(h) = p.h {
+        s.size.height = length(h);
+    }
+    if let Some(fl) = p.flex {
+        s.flex_grow = fl;
+        s.flex_basis = length(0.0_f32);
+    }
+}
+
+fn apply_align_justify(s: &mut Style, align: Option<&str>, justify: Option<&str>) {
+    s.align_items = match align {
+        Some("start") => Some(AlignItems::FlexStart),
+        Some("center") => Some(AlignItems::Center),
+        Some("end") => Some(AlignItems::FlexEnd),
+        Some("stretch") => Some(AlignItems::Stretch),
+        _ => None,
+    };
+    s.justify_content = match justify {
+        Some("start") => Some(JustifyContent::FlexStart),
+        Some("center") => Some(JustifyContent::Center),
+        Some("end") => Some(JustifyContent::FlexEnd),
+        Some("between") | Some("space_between") => Some(JustifyContent::SpaceBetween),
+        Some("around") | Some("space_around") => Some(JustifyContent::SpaceAround),
+        _ => None,
+    };
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
+}
+
+fn scale_alpha(c: [u8; 4], opacity: f32) -> [u8; 4] {
+    [c[0], c[1], c[2], ((c[3] as f32) * opacity.clamp(0.0, 1.0)).round() as u8]
+}
+
+fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let x = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 { (u as f32 + (v as f32 - u as f32) * x).round() as u8 };
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), mix(a[3], b[3])]
+}
+
+fn resolve_color(token: &str, palette: &Palette) -> [u8; 4] {
+    match token {
+        "bg" => palette.bg,
+        "surface" => palette.surface,
+        "accent" => palette.accent,
+        "border" => palette.border,
+        "text" => palette.text,
+        "muted" => palette.muted,
+        "success" => palette.success,
+        "danger" => palette.danger,
+        "none" | "transparent" => [0, 0, 0, 0],
+        hex => parse_hex_rgba(hex, palette.text),
+    }
+}
+
+fn with_alpha(c: [u8; 4], a: u8) -> [u8; 4] {
+    [c[0], c[1], c[2], a]
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn jp_fallback_font() -> Option<&'static FontVec> {
+    static JP_FONT: std::sync::OnceLock<Option<FontVec>> = std::sync::OnceLock::new();
+    JP_FONT
+        .get_or_init(|| {
+            let candidates = [
+                r"C:\Windows\Fonts\NotoSansJP-VF.ttf",
+                r"C:\Windows\Fonts\YuGothM.ttc",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                r"C:\Windows\Fonts\msgothic.ttc",
+            ];
+            for path in candidates {
+                if Path::new(path).is_file() {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        if let Ok(font) = FontVec::try_from_vec_and_index(bytes, 0) {
+                            return Some(font);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+fn measure_text_width(font: &FontVec, text: &str, px_size: f32) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(px_size));
+    let jp_scaled = jp_fallback_font().map(|f| f.as_scaled(PxScale::from(px_size)));
+    let mut width = 0.0f32;
+    let mut prev_glyph = None;
+    for ch in text.chars() {
+        let gid = scaled.glyph_id(ch);
+        if gid.0 == 0 {
+            if let Some(ref js) = jp_scaled {
+                let jgid = js.glyph_id(ch);
+                width += js.h_advance(jgid);
+                prev_glyph = None;
+                continue;
+            }
+        }
+        if let Some(prev) = prev_glyph {
+            width += scaled.kern(prev, gid);
+        }
+        prev_glyph = Some(gid);
+        width += scaled.h_advance(gid);
+    }
+    width
+}
+
+fn draw_text_on_pixmap(
+    pixmap: &mut Pixmap,
+    font: &FontVec,
+    text: &str,
+    start_x: f32,
+    top_y: f32,
+    px_size: f32,
+    rgba: [u8; 4],
+) {
+    if rgba[3] == 0 {
+        return;
+    }
+    let scaled = font.as_scaled(PxScale::from(px_size));
+    let jp_font = jp_fallback_font();
+    let jp_scaled = jp_font.map(|f| f.as_scaled(PxScale::from(px_size)));
+    let baseline_y = top_y + scaled.ascent();
+    let mut pen_x = start_x;
+    let mut prev_glyph = None;
+
+    let pm_w = pixmap.width() as i32;
+    let pm_h = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+
+    for ch in text.chars() {
+        let primary_gid = scaled.glyph_id(ch);
+        let (use_font, glyph_id, advance) = if primary_gid.0 == 0 {
+            if let (Some(jf), Some(js)) = (jp_font, &jp_scaled) {
+                let jgid = js.glyph_id(ch);
+                prev_glyph = None;
+                (jf, jgid, js.h_advance(jgid))
+            } else {
+                (font, primary_gid, scaled.h_advance(primary_gid))
+            }
+        } else {
+            if let Some(prev) = prev_glyph {
+                pen_x += scaled.kern(prev, primary_gid);
+            }
+            prev_glyph = Some(primary_gid);
+            (font, primary_gid, scaled.h_advance(primary_gid))
+        };
+
+        let glyph = glyph_id.with_scale_and_position(
+            PxScale::from(px_size),
+            ab_glyph::point(pen_x, baseline_y),
+        );
+        pen_x += advance;
+
+        if let Some(outlined) = use_font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let min_x = bounds.min.x as i32;
+            let min_y = bounds.min.y as i32;
+
+            outlined.draw(|gx, gy, cov| {
+                if cov <= 0.004 {
+                    return;
+                }
+                let px = min_x + gx as i32;
+                let py = min_y + gy as i32;
+                if px < 0 || py < 0 || px >= pm_w || py >= pm_h {
+                    return;
+                }
+                let sa = (rgba[3] as f32 / 255.0) * cov.clamp(0.0, 1.0);
+                let inv_sa = 1.0 - sa;
+                let idx = ((py as usize) * (pm_w as usize) + (px as usize)) * 4;
+
+                let sr = (rgba[0] as f32) * sa;
+                let sg = (rgba[1] as f32) * sa;
+                let sb = (rgba[2] as f32) * sa;
+
+                data[idx] = (sr + data[idx] as f32 * inv_sa).min(255.0) as u8;
+                data[idx + 1] = (sg + data[idx + 1] as f32 * inv_sa).min(255.0) as u8;
+                data[idx + 2] = (sb + data[idx + 2] as f32 * inv_sa).min(255.0) as u8;
+                data[idx + 3] = (sa * 255.0 + data[idx + 3] as f32 * inv_sa).min(255.0) as u8;
+            });
+        }
+    }
+}
+
+fn load_system_fonts() -> Result<(FontVec, FontVec)> {
+    let ui_candidates = [
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ];
+    let mono_candidates = [
+        r"C:\Windows\Fonts\consolab.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\lucon.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+    ];
+
+    let ui = load_first_font(&ui_candidates).context("no system UI font found")?;
+    let mono = load_first_font(&mono_candidates).context("no system monospace font found")?;
+    Ok((ui, mono))
+}
+
+fn collect_manifest_namespaces(manifest: &SkinManifest) -> Vec<String> {
+    let mut set = std::collections::HashSet::new();
+    let mut has_dynamic_registry = false;
+    collect_node_namespaces(&manifest.root, &mut set, &mut has_dynamic_registry);
+    for node in manifest.states.values() {
+        collect_node_namespaces(node, &mut set, &mut has_dynamic_registry);
+    }
+    for node in manifest.modals.values() {
+        collect_node_namespaces(node, &mut set, &mut has_dynamic_registry);
+    }
+    if has_dynamic_registry {
+        return Vec::new();
+    }
+    set.into_iter().collect()
+}
+
+fn collect_template_namespaces(s: &str, out: &mut std::collections::HashSet<String>) {
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        let key = &after[..close];
+        if let Some((ns, _)) = key.split_once('.') {
+            if !ns.is_empty() {
+                out.insert(ns.to_string());
+            }
+        }
+        rest = &after[close + 1..];
+    }
+}
+
+fn collect_node_namespaces(
+    node: &SkinNode,
+    out: &mut std::collections::HashSet<String>,
+    has_dynamic_registry: &mut bool,
+) {
+    match node {
+        SkinNode::Row { children, .. } | SkinNode::Col { children, .. } => {
+            for ch in children {
+                collect_node_namespaces(ch, out, has_dynamic_registry);
+            }
+        }
+        SkinNode::Text { text, .. } => collect_template_namespaces(text, out),
+        SkinNode::Bar { value_key, .. } => {
+            if let Some((ns, _)) = value_key.split_once('.') {
+                out.insert(ns.to_string());
+            }
+        }
+        SkinNode::Button {
+            label,
+            sublabel,
+            badge,
+            status_key,
+            ..
+        } => {
+            collect_template_namespaces(label, out);
+            if let Some(s) = sublabel {
+                collect_template_namespaces(s, out);
+            }
+            if let Some(b) = badge {
+                collect_template_namespaces(b, out);
+            }
+            if let Some(k) = status_key {
+                if let Some((ns, _)) = k.split_once('.') {
+                    out.insert(ns.to_string());
+                }
+            }
+        }
+        SkinNode::List { items_key, title, .. } => {
+            if let Some((ns, _)) = items_key.split_once('.') {
+                out.insert(ns.to_string());
+            }
+            if let Some(t) = title {
+                collect_template_namespaces(t, out);
+            }
+        }
+        SkinNode::Ring {
+            value_key, label, ..
+        } => {
+            if let Some((ns, _)) = value_key.split_once('.') {
+                out.insert(ns.to_string());
+            }
+            if let Some(l) = label {
+                collect_template_namespaces(l, out);
+            }
+        }
+        SkinNode::Badge { text, .. } => {
+            collect_template_namespaces(text, out);
+        }
+        SkinNode::Divider { label, .. } => {
+            if let Some(l) = label {
+                collect_template_namespaces(l, out);
+            }
+        }
+        SkinNode::Switch {
+            label, value_key, ..
+        }
+        | SkinNode::Slider {
+            label, value_key, ..
+        } => {
+            if let Some((ns, _)) = value_key.split_once('.') {
+                out.insert(ns.to_string());
+            }
+            if let Some(l) = label {
+                collect_template_namespaces(l, out);
+            }
+        }
+        SkinNode::Dropdown {
+            label,
+            value_key,
+            items_key,
+            ..
+        } => {
+            if let Some((ns, _)) = value_key.split_once('.') {
+                out.insert(ns.to_string());
+            }
+            if let Some(ik) = items_key {
+                if let Some((ns, _)) = ik.split_once('.') {
+                    out.insert(ns.to_string());
+                }
+            }
+            if let Some(l) = label {
+                collect_template_namespaces(l, out);
+            }
+        }
+        SkinNode::Tabs { items, .. } => {
+            for t in items {
+                collect_template_namespaces(&t.label, out);
+            }
+        }
+        SkinNode::WidgetGrid { .. }
+        | SkinNode::FavoritesBar { .. }
+        | SkinNode::WidgetEmbed { .. }
+        | SkinNode::HomeBoard { .. }
+        | SkinNode::WidgetToggleList { .. }
+        | SkinNode::SettingsPanel { .. } => {
+            *has_dynamic_registry = true;
+        }
+        _ => {}
+    }
+    if let Some(cond) = node_visible_if(node) {
+        let key = cond.trim().trim_start_matches('!');
+        if let Some((ns, _)) = key.split_once('.') {
+            out.insert(ns.to_string());
+        }
+    }
+}
+
+fn node_visible_if(node: &SkinNode) -> Option<&str> {
+    let bp = match node {
+        SkinNode::Row { box_props, .. }
+        | SkinNode::Col { box_props, .. }
+        | SkinNode::StateSwitch { box_props }
+        | SkinNode::Text { box_props, .. }
+        | SkinNode::Bar { box_props, .. }
+        | SkinNode::Button { box_props, .. }
+        | SkinNode::List { box_props, .. }
+        | SkinNode::WidgetGrid { box_props, .. }
+        | SkinNode::FavoritesBar { box_props, .. }
+        | SkinNode::WidgetEmbed { box_props, .. }
+        | SkinNode::HomeBoard { box_props, .. }
+        | SkinNode::Icon { box_props, .. }
+        | SkinNode::Image { box_props, .. }
+        | SkinNode::Ring { box_props, .. }
+        | SkinNode::WidgetToggleList { box_props, .. }
+        | SkinNode::SettingsPanel { box_props, .. }
+        | SkinNode::Surface { box_props, .. }
+        | SkinNode::Badge { box_props, .. }
+        | SkinNode::Divider { box_props, .. }
+        | SkinNode::Switch { box_props, .. }
+        | SkinNode::Tabs { box_props, .. }
+        | SkinNode::Slider { box_props, .. }
+        | SkinNode::Dropdown { box_props, .. } => box_props,
+        SkinNode::Spacer { .. } => return None,
+    };
+    bp.visible_if.as_deref()
+}
+
+fn value_is_truthy(v: Value) -> bool {
+    match v {
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty() && !s.eq_ignore_ascii_case("false") && s != "0",
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::Null => false,
+    }
+}
+
+fn eval_visible_if(cond: &str, store: &WidgetStateStore) -> bool {
+    let trimmed = cond.trim();
+    if let Some(neg) = trimmed.strip_prefix('!') {
+        !store.get_value(neg.trim()).map(value_is_truthy).unwrap_or(false)
+    } else {
+        store.get_value(trimmed).map(value_is_truthy).unwrap_or(false)
+    }
+}
+
+fn find_first_surface_shm(node: &SkinNode) -> Option<String> {
+    match node {
+        SkinNode::Surface { shm_name, .. } => Some(shm_name.clone()),
+        SkinNode::Row { children, .. } | SkinNode::Col { children, .. } => {
+            children.iter().find_map(find_first_surface_shm)
+        }
+        _ => None,
+    }
+}
+
+fn set_surface_height(node: &mut SkinNode, target_shm: &str, new_h: f32) {
+    match node {
+        SkinNode::Surface {
+            box_props,
+            shm_name,
+            ..
+        } if shm_name == target_shm => {
+            box_props.h = Some(new_h);
+        }
+        SkinNode::Row { children, .. } | SkinNode::Col { children, .. } => {
+            for ch in children {
+                set_surface_height(ch, target_shm, new_h);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn load_first_font(candidates: &[&str]) -> Option<FontVec> {
+    for path in candidates {
+        if Path::new(path).is_file() {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(font) = FontVec::try_from_vec(bytes) {
+                    return Some(font);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_rgba_scaled(
+    pixmap: &mut Pixmap,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    opacity: f32,
+) {
+    if src_w == 0 || src_h == 0 || dst_w < 1.0 || dst_h < 1.0 || opacity <= 0.001 {
+        return;
+    }
+    let pm_w = pixmap.width() as i32;
+    let pm_h = pixmap.height() as i32;
+    let x0 = (dst_x.round() as i32).max(0);
+    let y0 = (dst_y.round() as i32).max(0);
+    let x1 = ((dst_x + dst_w).round() as i32).min(pm_w);
+    let y1 = ((dst_y + dst_h).round() as i32).min(pm_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if src.len() < sw * sh * 4 {
+        return;
+    }
+    let data = pixmap.data_mut();
+    let alpha_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let dst_w_i = (x1 - x0) as usize;
+    let dst_h_i = (y1 - y0) as usize;
+
+    // Fast 1:1 pixel-exact copy when source and destination sizes match (within 2px rounding).
+    if alpha_u8 == 255 && dst_w_i.abs_diff(sw) <= 2 && dst_h_i.abs_diff(sh) <= 2 {
+        let copy_w = sw.min(dst_w_i).min((pm_w - x0).max(0) as usize);
+        let copy_h = sh.min(dst_h_i).min((pm_h - y0).max(0) as usize);
+        for row in 0..copy_h {
+            let src_off = row * sw * 4;
+            let dst_off = ((y0 as usize + row) * (pm_w as usize) + (x0 as usize)) * 4;
+            data[dst_off..dst_off + copy_w * 4].copy_from_slice(&src[src_off..src_off + copy_w * 4]);
+        }
+        return;
+    }
+
+    // Fast integer nearest-neighbor with precomputed X lookup table (10x faster than float bilinear).
+    let mut sx_lut = Vec::with_capacity(dst_w_i);
+    for px in x0..x1 {
+        let sx = ((((px as f32 - dst_x) / dst_w).clamp(0.0, 0.9999)) * sw as f32) as usize;
+        sx_lut.push(sx * 4);
+    }
+
+    for py in y0..y1 {
+        let sy = ((((py as f32 - dst_y) / dst_h).clamp(0.0, 0.9999)) * sh as f32) as usize;
+        let row_off = sy * sw * 4;
+        let dst_row = (py as usize) * (pm_w as usize) * 4;
+        if alpha_u8 == 255 {
+            for (i, &sx4) in sx_lut.iter().enumerate() {
+                let si = row_off + sx4;
+                let di = dst_row + (x0 as usize + i) * 4;
+                data[di] = src[si];
+                data[di + 1] = src[si + 1];
+                data[di + 2] = src[si + 2];
+                data[di + 3] = 255;
+            }
+        } else {
+            let a = alpha_u8 as u32;
+            let inv_a = 255 - a;
+            for (i, &sx4) in sx_lut.iter().enumerate() {
+                let si = row_off + sx4;
+                let di = dst_row + (x0 as usize + i) * 4;
+                data[di] = ((src[si] as u32 * a + data[di] as u32 * inv_a) / 255) as u8;
+                data[di + 1] = ((src[si + 1] as u32 * a + data[di + 1] as u32 * inv_a) / 255) as u8;
+                data[di + 2] = ((src[si + 2] as u32 * a + data[di + 2] as u32 * inv_a) / 255) as u8;
+                data[di + 3] = (a + (data[di + 3] as u32 * inv_a) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
+fn flick_direction(dx: f32, dy: f32) -> &'static str {
+    if dx.hypot(dy) < 22.0 {
+        "center"
+    } else if dx.abs() >= dy.abs() {
+        if dx < 0.0 { "left" } else { "right" }
+    } else if dy < 0.0 {
+        "up"
+    } else {
+        "down"
+    }
+}
+
+fn flick_labels_for_target(target: &str) -> Option<[&'static str; 5]> {
+    Some(match target {
+        "f_a" => ["あ", "い", "う", "え", "お"],
+        "f_ka" => ["か", "き", "く", "け", "こ"],
+        "f_sa" => ["さ", "し", "す", "せ", "そ"],
+        "f_ta" => ["た", "ち", "つ", "て", "と"],
+        "f_na" => ["な", "に", "ぬ", "ね", "の"],
+        "f_ha" => ["は", "ひ", "ふ", "へ", "ほ"],
+        "f_ma" => ["ま", "み", "む", "め", "も"],
+        "f_ya" => ["や", "「", "ゆ", "」", "よ"],
+        "f_ra" => ["ら", "り", "る", "れ", "ろ"],
+        "f_wa" => ["わ", "を", "ん", "ー", "～"],
+        "f_sym" => ["、", "。", "？", "！", "・"],
+        _ => return None,
+    })
+}

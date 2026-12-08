@@ -1,0 +1,177 @@
+{
+  "schema_version": 3,
+  "id": "watch-tablet",
+  "name": "Watch + Tablet",
+  "version": "1.0.0",
+  "author": "WristRig Contributors",
+  "license": "MIT",
+  "description": "Minimal round watch on your wrist that summons a floating mobile-style 3D tablet in front of you with Home widgets, App drawer, Favorites dock, and Settings.",
+  "tags": ["watch", "tablet", "launcher", "round"],
+  "min_wristrig_version": "0.1.0",
+  "anchor": "center",
+  "animation": {
+    "transition_ms": 180,
+    "hover_ms": 100,
+    "window_open": "scale_fade",
+    "window_open_ms": 200,
+    "window_open_scale": 0.88,
+    "swipe_transition": "slide_fade",
+    "swipe_distance_px": 110.0,
+    "swipe_rubber_band": true
+  },
+  "canvas": {
+    "width": 304,
+    "height": 304,
+    "transparent": true
+  },
+  "style": {
+    "corner_radius": 28.0,
+    "button_radius": 18.0,
+    "glass_sheen": true,
+    "toggle_style": "pill",
+    "bg_color": "#07090d",
+    "surface_color": "#10141c",
+    "border_color": "#ffffff26",
+    "button_bg": "#ffffff14",
+    "button_hover_bg": "#ffffff2c",
+    "text_color": "#f8fafc",
+    "muted_color": "#8e9db2",
+    "success_color": "#34d399",
+    "danger_color": "#f87171"
+  },
+  "floating_frame": {
+    "card": "bg",
+    "border": "border",
+    "radius": 30.0,
+    "padding": 18.0,
+    "shadow": true,
+    "close_button_shape": "pill",
+    "default_width_meters": 0.46,
+    "default_distance_meters": 0.70,
+    "default_curvature": 0.06
+  },
+  "default_state": "watch",
+  "icon_style": "soft",
+  "swipe": { "up": "open_window:tablet", "down": "close_window:tablet", "threshold_px": 48.0 },
+  "default_color": "blue",
+  "colors": {
+    "blue": { "label": "Tablet Blue", "accent": "#38bdf8" },
+    "mint": { "label": "Mint", "accent": "#34d399" },
+    "violet": { "label": "Violet", "accent": "#a78bfa" },
+    "amber": { "label": "Amber", "accent": "#fbbf24" }
+  },
+  "root": {
+    "type": "col",
+    "padding": 2,
+    "align": "center",
+    "justify": "center",
+    "children": [
+      {
+        "type": "col",
+        "w": 300,
+        "h": 300,
+        "padding": 22,
+        "gap": 8,
+        "align": "center",
+        "justify": "center",
+        "card": "bg",
+        "border": "border",
+        "radius": 150,
+        "shadow": false,
+        "children": [
+          { "type": "text", "text": "{time.date}", "size": 12.5, "color": "muted" },
+          { "type": "text", "text": "{time.hhmm}", "size": 62, "color": "text" },
+          {
+            "type": "row",
+            "gap": 12,
+            "align": "center",
+            "justify": "center",
+            "children": [
+              { "type": "ring", "w": 56, "h": 56, "thickness": 5, "value_key": "vr.hmd_battery_num",   "color": "accent",  "label": "HMD" },
+              { "type": "ring", "w": 56, "h": 56, "thickness": 5, "value_key": "vr.left_battery_num",  "color": "success", "label": "L" },
+              { "type": "ring", "w": 56, "h": 56, "thickness": 5, "value_key": "vr.right_battery_num", "color": "success", "label": "R" }
+            ]
+          },
+          { "type": "button", "w": 152, "h": 38, "shape": "pill", "label": "Open Tablet", "on_click": "toggle_window:tablet" }
+        ]
+      }
+    ]
+  },
+  "states": {
+    "watch": { "type": "row", "gap": 0, "children": [] }
+  },
+  "windows": {
+    "tablet": {
+      "width_meters": 0.64,
+      "distance_meters": 0.74,
+      "curvature": 0.06,
+      "canvas": { "width": 920, "height": 580, "transparent": true },
+      "default_state": "home",
+      "swipe": { "order": ["home", "apps", "settings"], "down": "close_window:tablet", "wrap": true, "threshold_px": 56.0 },
+      "root": {
+        "type": "col",
+        "padding": 18,
+        "gap": 12,
+        "card": "bg",
+        "radius": 32,
+        "shadow": true,
+        "children": [
+          {
+            "type": "row",
+            "h": 40,
+            "padding": 4,
+            "gap": 14,
+            "align": "center",
+            "children": [
+              { "type": "text", "text": "{time.hhmm}", "size": 22, "font": "mono", "color": "text" },
+              { "type": "text", "text": "{time.date}  •  VR {vr.elapsed}", "size": 13, "color": "muted" },
+              { "type": "spacer", "flex": 1 },
+              { "type": "text", "text": "HMD {vr.hmd_battery}   L {vr.left_battery}   R {vr.right_battery}", "size": 12.5, "font": "mono", "color": "accent" },
+              { "type": "button", "w": 68, "h": 34, "shape": "pill", "font_size": 12, "status_key": "_win.tablet.curved", "label": "{_win.tablet.curve_label}", "on_click": "window_curve:tablet" },
+              { "type": "button", "w": 54, "h": 34, "shape": "pill", "font_size": 12, "status_key": "_win.tablet.locked", "label": "Lock", "on_click": "window_lock:tablet" },
+              { "type": "button", "w": 84, "h": 34, "shape": "pill", "label": "Close", "on_click": "close_window:tablet" }
+            ]
+          },
+          { "type": "state_switch", "flex": 1 },
+          {
+            "type": "row",
+            "h": 48,
+            "padding": 4,
+            "gap": 10,
+            "align": "center",
+            "justify": "center",
+            "children": [
+              { "type": "button", "w": 124, "h": 40, "shape": "pill", "active_state": "home",     "label": "Home",     "on_click": "set_state:home" },
+              { "type": "button", "w": 124, "h": 40, "shape": "pill", "active_state": "apps",     "label": "Apps",     "on_click": "set_state:apps" },
+              { "type": "button", "w": 124, "h": 40, "shape": "pill", "active_state": "settings", "label": "Settings", "on_click": "set_state:settings" }
+            ]
+          }
+        ]
+      },
+      "states": {
+        "home": {
+          "type": "col",
+          "gap": 10,
+          "children": [
+            { "type": "home_board", "h": 356, "columns": 4, "rows": 3, "gap": 10 },
+            { "type": "favorites_bar", "h": 62, "max_items": 6, "shape": "pill", "gap": 8 }
+          ]
+        },
+        "apps": {
+          "type": "col",
+          "gap": 12,
+          "children": [
+            { "type": "widget_grid", "h": 340, "columns": 4, "rows": 3, "title": "All Apps" }
+          ]
+        },
+        "settings": {
+          "type": "col",
+          "gap": 12,
+          "children": [
+            { "type": "settings_panel", "h": 410, "tab_position": "left", "tab_style": "pill", "layout": "list" }
+          ]
+        }
+      }
+    }
+  }
+}

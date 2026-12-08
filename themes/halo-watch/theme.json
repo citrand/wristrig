@@ -1,0 +1,133 @@
+{
+  "schema_version": 3,
+  "id": "halo-watch",
+  "name": "Halo Watch",
+  "version": "1.0.0",
+  "author": "WristRig Contributors",
+  "license": "MIT",
+  "description": "Circular smartwatch-inspired non-square theme with radial battery rings, floating Favorites dock, and inline Home Widget card.",
+  "tags": ["watch", "round", "minimal"],
+  "min_wristrig_version": "0.1.0",
+  "anchor": "center",
+  "animation": {
+    "transition_ms": 180,
+    "hover_ms": 100
+  },
+  "canvas": {
+    "width": 560,
+    "height": 540,
+    "transparent": true
+  },
+  "style": {
+    "corner_radius": 28.0,
+    "button_radius": 20.0,
+    "glass_sheen": true,
+    "toggle_style": "pill",
+    "bg_color": "#141923",
+    "surface_color": "#1e2636",
+    "border_color": "#ffffff3a",
+    "button_bg": "#ffffff1e",
+    "button_hover_bg": "#ffffff3d",
+    "text_color": "#ffffff",
+    "muted_color": "#9fb0c7",
+    "success_color": "#34d399",
+    "danger_color": "#f87171"
+  },
+  "floating_frame": {
+    "card": "bg",
+    "border": "border",
+    "radius": 28.0,
+    "padding": 18.0,
+    "shadow": true,
+    "close_button_shape": "pill",
+    "default_width_meters": 0.42,
+    "default_distance_meters": 0.65,
+    "default_curvature": 0.06
+  },
+  "default_state": "compact",
+  "swipe": { "order": ["compact", "apps", "settings"], "wrap": true, "threshold_px": 52.0 },
+  "default_color": "sky",
+  "colors": {
+    "sky": { "label": "Halo Sky", "accent": "#38bdf8" },
+    "mint": { "label": "Sport Mint", "accent": "#34d399" },
+    "coral": { "label": "Warm Coral", "accent": "#fb7185" }
+  },
+  "root": {
+    "type": "col",
+    "padding": 10,
+    "gap": 12,
+    "align": "center",
+    "children": [
+      { "type": "state_switch" },
+      {
+        "type": "row",
+        "gap": 10,
+        "padding": 8,
+        "align": "center",
+        "card": "bg",
+        "radius": 28,
+        "children": [
+          { "type": "button", "w": 92, "h": 40, "shape": "pill", "active_state": "compact",  "label": "Watch",    "on_click": "set_state:compact" },
+          { "type": "button", "w": 92, "h": 40, "shape": "pill", "active_state": "expanded", "label": "Apps",     "on_click": "set_state:expanded" },
+          { "type": "button", "w": 92, "h": 40, "shape": "pill", "active_state": "settings", "label": "Settings", "on_click": "set_state:settings" }
+        ]
+      }
+    ]
+  },
+  "states": {
+    "compact": {
+      "type": "col",
+      "gap": 12,
+      "align": "center",
+      "children": [
+        {
+          "type": "col",
+          "w": 310,
+          "h": 310,
+          "padding": 26,
+          "gap": 10,
+          "align": "center",
+          "justify": "center",
+          "card": "bg",
+          "radius": 155,
+          "shadow": true,
+          "children": [
+            { "type": "text", "text": "{time.date}", "size": 13, "color": "muted" },
+            { "type": "text", "text": "{time.hhmm}", "size": 68, "color": "text" },
+            { "type": "text", "text": "VR {vr.elapsed}", "size": 12, "font": "mono", "color": "accent" },
+            {
+              "type": "row",
+              "gap": 14,
+              "align": "center",
+              "justify": "center",
+              "children": [
+                { "type": "ring", "w": 68, "h": 68, "thickness": 6, "value_key": "vr.hmd_battery_num",   "color": "accent",  "label": "HMD" },
+                { "type": "ring", "w": 68, "h": 68, "thickness": 6, "value_key": "vr.left_battery_num",  "color": "success", "label": "L" },
+                { "type": "ring", "w": 68, "h": 68, "thickness": 6, "value_key": "vr.right_battery_num", "color": "success", "label": "R" }
+              ]
+            }
+          ]
+        },
+        { "type": "favorites_bar", "w": 360, "h": 62, "max_items": 5, "shape": "circle", "gap": 12 }
+      ]
+    },
+    "expanded": {
+      "type": "col",
+      "w": 520,
+      "gap": 10,
+      "children": [
+        { "type": "widget_embed" },
+        { "type": "widget_grid", "h": 210, "columns": 3, "rows": 2, "title": "Apps" },
+        { "type": "list", "h": 116, "title": "Notifications", "items_key": "notifications.items" }
+      ]
+    },
+    "settings": {
+      "type": "col",
+      "w": 520,
+      "gap": 10,
+      "children": [
+        { "type": "settings_panel", "h": 410, "tab_position": "bottom", "tab_style": "pill", "layout": "list" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "apps": [
+    {
+      "id": "keyboard",
+      "name": "Keyboard",
+      "version": "2.1.0",
+      "author": "WristRig Contributors",
+      "description": "Standard TKL + Japanese Flick VR keyboard with Copy/Paste and VRChat OSC.",
+      "release_notes": "Added Japanese Flick layout view, Shift+Enter modifier support, and 1-tap Copy/Paste.",
+      "tags": ["keyboard", "input", "flick"],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-keyboard.zip",
+      "sha256": ""
+    },
+    {
+      "id": "desktop",
+      "name": "Desktop",
+      "version": "2.0.0",
+      "author": "WristRig Contributors",
+      "description": "Zero-copy GPU PC window capture with VR click/scroll (up to 4 windows).",
+      "release_notes": "90Hz WGC GPU zero-copy pipeline with suspend-on-hide.",
+      "tags": ["desktop", "window"],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-desktop.zip",
+      "sha256": ""
+    },
+    {
+      "id": "browser",
+      "name": "Browser",
+      "version": "1.0.0",
+      "author": "WristRig Contributors",
+      "description": "Hybrid WebView2 VR browser with PWA bookmarks, Paste URL, and Open on PC.",
+      "release_notes": "Initial release with persistent login profile and WGC capture.",
+      "tags": ["browser", "web", "pwa"],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-browser.zip",
+      "sha256": ""
+    },
+    {
+      "id": "media",
+      "name": "Media",
+      "version": "1.0.0",
+      "author": "WristRig Contributors",
+      "description": "Windows SMTC media controller, master volume deck, and inline Now Playing card.",
+      "release_notes": "Initial release with inline Home Screen Now Playing embed.",
+      "tags": ["media", "audio"],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-media.zip",
+      "sha256": ""
+    }
+  ],
+  "themes": [
+    {
+      "id": "halo-watch",
+      "name": "Halo Watch",
+      "version": "1.0.0",
+      "author": "WristRig Contributors",
+      "description": "Circular smartwatch theme with radial battery rings and Favorites dock.",
+      "release_notes": "Initial release featuring non-square circular dial and ring gauges.",
+      "tags": ["watch", "round", "minimal"],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/wristrig-themes/releases/latest/download/halo-watch-v1.0.0.zip",
+      "sha256": ""
+    }
+  ]
+}

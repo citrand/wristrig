@@ -186,11 +186,6 @@ impl WidgetRouter {
         }
     }
 
-    /// Send a UI interaction event (`click`, `scroll`, `setting_changed`, etc.) to a connected widget.
-    pub fn send_ui_event(&self, widget_id: &str, event: &str, target: &str) -> bool {
-        self.send_ui_event_with_value(widget_id, event, target, None)
-    }
-
     /// Send a UI or setting event with an optional JSON payload to a connected widget.
     pub fn send_ui_event_with_value(
         &self,

@@ -15,14 +15,6 @@ pub const SURFACE_MAGIC: u32 = 0x5752_5346; // "WRSF"
 pub const SURFACE_HEADER_BYTES: usize = 24;
 const MAX_SURFACE_DIM: u32 = 1920;
 
-/// Snapshot of a decoded RGBA8 frame read from shared memory.
-pub struct SurfaceFrame {
-    pub seq: u64,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
 #[cfg(target_os = "windows")]
 struct MappedSurface {
     handle: windows::Win32::Foundation::HANDLE,

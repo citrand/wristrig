@@ -390,6 +390,39 @@ type FnVRGetInitErrorDesc = unsafe extern "C" fn(EVRInitError) -> *const c_char;
 
 /// Live handle to `openvr_api.dll` and its `IVRSystem`, `IVROverlay`, and `IVRInput` tables.
 pub type EVRSettingsError = i32;
+pub type EVRApplicationError = i32;
+
+#[repr(C)]
+pub struct VR_IVRApplications_FnTable {
+    pub AddApplicationManifest: unsafe extern "system" fn(
+        pchApplicationManifestFullPath: *const c_char,
+        bTemporary: bool,
+    ) -> EVRApplicationError,
+    pub RemoveApplicationManifest: unsafe extern "system" fn(
+        pchApplicationManifestFullPath: *const c_char,
+    ) -> EVRApplicationError,
+    pub IsApplicationInstalled: unsafe extern "system" fn(pchAppKey: *const c_char) -> bool,
+    pub GetApplicationCount: unsafe extern "system" fn() -> u32,
+    pub GetApplicationKeyByIndex: *const c_void,
+    pub GetApplicationKeyByProcessId: *const c_void,
+    pub LaunchApplication: *const c_void,
+    pub LaunchTemplateApplication: *const c_void,
+    pub LaunchApplicationFromMimeType: *const c_void,
+    pub LaunchDashboardOverlay: *const c_void,
+    pub CancelApplicationLaunch: *const c_void,
+    pub IdentifyApplication: *const c_void,
+    pub GetApplicationProcessId: *const c_void,
+    pub GetApplicationsErrorNameFromEnum:
+        unsafe extern "system" fn(error: EVRApplicationError) -> *const c_char,
+    pub GetApplicationPropertyString: *const c_void,
+    pub GetApplicationPropertyBool: *const c_void,
+    pub GetApplicationPropertyUint64: *const c_void,
+    pub SetApplicationAutoLaunch: unsafe extern "system" fn(
+        pchAppKey: *const c_char,
+        bAutoLaunch: bool,
+    ) -> EVRApplicationError,
+    pub GetApplicationAutoLaunch: unsafe extern "system" fn(pchAppKey: *const c_char) -> bool,
+}
 
 #[repr(C)]
 pub struct VR_IVRSettings_FnTable {
@@ -456,6 +489,7 @@ pub struct OpenVrClient {
     pub system: *const VR_IVRSystem_FnTable,
     pub overlay: *const VR_IVROverlay_FnTable,
     pub input: Option<*const VR_IVRInput_FnTable>,
+    pub applications: Option<*const VR_IVRApplications_FnTable>,
 }
 
 // OpenVR pointers are owned exclusively by the dedicated VR thread once moved there.
@@ -539,6 +573,13 @@ impl OpenVrClient {
             )
             .ok();
 
+            let applications = resolve_fn_table::<VR_IVRApplications_FnTable>(
+                &get_iface,
+                err_desc_fn.as_deref(),
+                &["FnTable:IVRApplications_007", "FnTable:IVRApplications_006"],
+            )
+            .ok();
+
             if let Ok(settings) = resolve_fn_table::<VR_IVRSettings_FnTable>(
                 &get_iface,
                 err_desc_fn.as_deref(),
@@ -553,6 +594,7 @@ impl OpenVrClient {
                 system,
                 overlay,
                 input,
+                applications,
             })
         }
     }
@@ -567,7 +609,92 @@ impl OpenVrClient {
             }
         }
     }
+
+    /// Return true if WristRig is currently registered to auto-launch with SteamVR.
+    pub fn is_steamvr_autolaunch(&self) -> bool {
+        let Some(apps) = self.applications else {
+            return false;
+        };
+        let app_key = CString::new(STEAMVR_APP_KEY).expect("static CString");
+        unsafe {
+            let tbl = &*apps;
+            (tbl.IsApplicationInstalled)(app_key.as_ptr())
+                && (tbl.GetApplicationAutoLaunch)(app_key.as_ptr())
+        }
+    }
+
+    /// Register or unregister WristRig's `manifest.vrmanifest` for SteamVR auto-launch.
+    pub fn set_steamvr_autolaunch(&self, enabled: bool) -> Result<bool> {
+        let Some(apps) = self.applications else {
+            bail!("OpenVR IVRApplications interface unavailable");
+        };
+        let exe_path = std::env::current_exe().context("failed to resolve current_exe")?;
+        let exe_dir = exe_path
+            .parent()
+            .context("failed to resolve executable directory")?;
+        let manifest_path = exe_dir.join("manifest.vrmanifest");
+        let exe_name = exe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wristrig.exe");
+
+        if enabled {
+            let manifest_json = serde_json::json!({
+                "source": "builtin",
+                "applications": [
+                    {
+                        "app_key": STEAMVR_APP_KEY,
+                        "launch_type": "binary",
+                        "binary_path_windows": exe_name,
+                        "is_dashboard_overlay": true,
+                        "strings": {
+                            "en_us": {
+                                "name": "WristRig",
+                                "description": "SteamVR wrist-mounted modular overlay and app launcher"
+                            },
+                            "ja_jp": {
+                                "name": "WristRig",
+                                "description": "SteamVR 手首オーバーレイ＆アプリランチャー"
+                            }
+                        }
+                    }
+                ]
+            });
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest_json)?)
+                .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+        }
+
+        let clean_path = manifest_path
+            .canonicalize()
+            .unwrap_or_else(|_| manifest_path.clone());
+        let raw_str = clean_path.to_string_lossy();
+        let stripped = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+        let c_manifest = CString::new(stripped).context("invalid vrmanifest path")?;
+        let c_key = CString::new(STEAMVR_APP_KEY).expect("static CString");
+
+        unsafe {
+            let tbl = &*apps;
+            if enabled {
+                let err = (tbl.AddApplicationManifest)(c_manifest.as_ptr(), false);
+                if err != 0 {
+                    bail!("IVRApplications::AddApplicationManifest failed (code {err})");
+                }
+                let err2 = (tbl.SetApplicationAutoLaunch)(c_key.as_ptr(), true);
+                if err2 != 0 {
+                    bail!("IVRApplications::SetApplicationAutoLaunch(true) failed (code {err2})");
+                }
+                info!(manifest = %stripped, "registered WristRig for SteamVR auto-launch");
+            } else {
+                let _ = (tbl.SetApplicationAutoLaunch)(c_key.as_ptr(), false);
+                let _ = (tbl.RemoveApplicationManifest)(c_manifest.as_ptr());
+                info!(manifest = %stripped, "unregistered WristRig from SteamVR auto-launch");
+            }
+        }
+        Ok(self.is_steamvr_autolaunch())
+    }
 }
+
+const STEAMVR_APP_KEY: &str = "citrand.wristrig";
 
 impl Drop for OpenVrClient {
     fn drop(&mut self) {

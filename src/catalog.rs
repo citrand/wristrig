@@ -203,8 +203,12 @@ pub async fn download_and_apply_core_update(download_url: &str) -> Result<PathBu
                 extracted = true;
             } else if let Some(rel) = lower
                 .find("/input/")
+                .or_else(|| lower.find("/locales/"))
                 .map(|idx| &raw_name[idx + 1..])
-                .or_else(|| lower.starts_with("input/").then_some(raw_name.as_str()))
+                .or_else(|| {
+                    (lower.starts_with("input/") || lower.starts_with("locales/"))
+                        .then_some(raw_name.as_str())
+                })
             {
                 if let Some(dir) = &exe_dir {
                     let dest = dir.join(rel);

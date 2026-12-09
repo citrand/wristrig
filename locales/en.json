@@ -8,6 +8,11 @@
   "settings.popup_alerts": "Popup Alerts",
   "settings.alert_position": "Alert Position",
   "settings.alert_duration": "Alert Duration",
+  "settings.xsoverlay_bridge": "XSOverlay Alerts",
+  "settings.steamvr_autolaunch": "SteamVR Auto-Start",
+  "settings.debug_console": "Debug Log Console",
+  "settings.restart_app": "Restart WristRig",
+  "settings.quit_app": "Quit WristRig",
   "val.auto": "AUTO",
   "val.left": "LEFT",
   "val.right": "RIGHT",
@@ -15,6 +20,10 @@
   "val.inner": "INNER",
   "val.on": "ON",
   "val.off": "OFF",
+  "val.registered": "REGISTERED",
+  "val.unregistered": "OFF",
+  "val.restart": "RESTART",
+  "val.quit": "QUIT",
   "val.bottom": "BOTTOM",
   "val.top": "TOP"
 }

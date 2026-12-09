@@ -303,6 +303,14 @@ impl OpenVrOverlayBackend {
         self.anchor_base_height_m = None;
     }
 
+    pub fn is_steamvr_autolaunch(&self) -> bool {
+        self.client.is_steamvr_autolaunch()
+    }
+
+    pub fn set_steamvr_autolaunch(&self, enabled: bool) -> Result<bool> {
+        self.client.set_steamvr_autolaunch(enabled)
+    }
+
     fn current_anchor_delta_y(&self) -> f32 {
         let width_m = self.config.width_meters.clamp(0.06, 0.5);
         let height_m = width_m * (self.active_content_height as f32 / self.canvas_width.max(1) as f32);

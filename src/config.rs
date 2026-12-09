@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 pub struct AppConfig {
     #[serde(default = "default_language")]
     pub language: String,
+    /// When true, opens a debug console window and outputs tracing logs.
+    #[serde(default)]
+    pub debug_console: bool,
     #[serde(default, rename = "theme", alias = "skin")]
     pub skin: SkinConfig,
     #[serde(default)]
@@ -32,6 +35,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: default_language(),
+            debug_console: false,
             skin: SkinConfig::default(),
             wrist: WristConfig::default(),
             widgets: WidgetHostConfig::default(),

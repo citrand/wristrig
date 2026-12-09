@@ -1,4 +1,5 @@
 //! WristRig application entrypoint.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
 mod catalog;
@@ -10,6 +11,7 @@ mod skin;
 mod vr;
 mod widgets;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -32,10 +34,13 @@ use crate::widgets::store::WidgetStateStore;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_tracing();
     catalog::cleanup_previous_update_binary();
 
     let config = AppConfig::load_default()?;
+    let cli_debug = std::env::args().any(|a| a == "--debug" || a == "--console");
+    set_debug_console_enabled(config.debug_console || cli_debug);
+    init_tracing();
+
     info!(
         skin = %config.skin.active,
         theme = %config.skin.theme,
@@ -49,6 +54,12 @@ async fn main() -> Result<()> {
     let (ui_cmd_tx, mut ui_cmd_rx) = mpsc::unbounded_channel::<SkinUiCommand>();
     let (wrist_override_tx, wrist_override_rx) = watch::channel::<Option<WristConfig>>(None);
     let (skin_override_tx, skin_override_rx) = watch::channel::<Option<String>>(None);
+    let (autolaunch_cmd_tx, autolaunch_cmd_rx) = watch::channel::<Option<bool>>(None);
+
+    // Optional external notification compatibility listeners (live-toggleable from VR Settings).
+    let compat_service =
+        NotificationCompatService::new(config.compat.notification_bridge.clone(), event_tx.clone());
+    compat_service.spawn_if_enabled();
 
     let store = WidgetStateStore::new();
     let router = WidgetRouter::default();
@@ -203,6 +214,7 @@ async fn main() -> Result<()> {
     let store_cmd = store.clone();
     let skin_mgr_cmd = skin_manager.clone();
     let locales_cmd = locales_root.clone();
+    let compat_cmd = compat_service.clone();
     let apps_root_cmd = if app_root.join("apps").is_dir() {
         app_root.join("apps")
     } else {
@@ -240,6 +252,8 @@ async fn main() -> Result<()> {
                         &wrist_override_tx,
                         &skin_override_tx,
                         &notif_cfg_tx,
+                        &autolaunch_cmd_tx,
+                        &compat_cmd,
                         &locales_cmd,
                         &apps_root_cmd,
                         &themes_root_cmd,
@@ -328,11 +342,6 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Start optional external notification compatibility listeners if enabled in config.
-    let compat_service =
-        NotificationCompatService::new(config.compat.notification_bridge.clone(), event_tx.clone());
-    compat_service.spawn_if_enabled();
-
     // Start unified SteamVR tracking + declarative native rendering thread.
     let actions_manifest_path = app_root.join("input").join("actions.json");
     let mut vr_runtime = spawn_vr_runtime(
@@ -348,6 +357,7 @@ async fn main() -> Result<()> {
         skin_override_rx,
         hud_notif_rx,
         notif_cfg_rx,
+        autolaunch_cmd_rx,
     );
 
     info!("WristRig is running. Look at your wrist in SteamVR! Press Ctrl+C to exit.");
@@ -373,6 +383,8 @@ fn handle_system_command(
     wrist_override_tx: &watch::Sender<Option<WristConfig>>,
     skin_override_tx: &watch::Sender<Option<String>>,
     notif_cfg_tx: &watch::Sender<HudNotificationConfig>,
+    autolaunch_cmd_tx: &watch::Sender<Option<bool>>,
+    compat_service: &NotificationCompatService,
     locales_root: &std::path::Path,
     apps_root: &std::path::Path,
     themes_root: &std::path::Path,
@@ -387,7 +399,55 @@ fn handle_system_command(
     let mut skin_changed = false;
     let mut notif_changed = false;
 
-    if cmd == "check_core_update" {
+    if cmd == "refresh_settings" {
+        if let Ok(sup) = shared_supervisor.lock() {
+            sync_widget_registry(store, &sup, &cfg, locales_root);
+        }
+        return;
+    } else if cmd == "toggle_xsoverlay_notif" {
+        let currently_on =
+            cfg.compat.notification_bridge.websocket_enabled || cfg.compat.notification_bridge.udp_enabled;
+        let next = !currently_on;
+        cfg.compat.notification_bridge.websocket_enabled = next;
+        cfg.compat.notification_bridge.udp_enabled = next;
+        compat_service.apply_config(cfg.compat.notification_bridge.clone());
+        info!(enabled = next, "toggled XSOverlay-compatible notification bridge");
+    } else if cmd == "toggle_steamvr_autolaunch" {
+        let current = store
+            .get_value("_sys.steamvr_autolaunch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let _ = autolaunch_cmd_tx.send(Some(!current));
+        return;
+    } else if cmd == "toggle_debug_console" {
+        cfg.debug_console = !cfg.debug_console;
+        set_debug_console_enabled(cfg.debug_console);
+        info!(enabled = cfg.debug_console, "toggled debug console logging");
+    } else if cmd == "restart_app" || cmd == "quit_app" {
+        let restart = cmd == "restart_app";
+        let st = store.clone();
+        let sup_arc = Arc::clone(shared_supervisor);
+        let rt = router.clone();
+        tokio::spawn(async move {
+            info!(restart, "executing user-requested WristRig power action");
+            rt.send_shutdown_all();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Ok(mut sup) = sup_arc.lock() {
+                sup.stop_all(Some(&st));
+            }
+            if restart {
+                if let Ok(exe_path) = std::env::current_exe() {
+                    let mut c = std::process::Command::new(&exe_path);
+                    if let Some(dir) = exe_path.parent() {
+                        c.current_dir(dir);
+                    }
+                    let _ = c.spawn();
+                }
+            }
+            std::process::exit(0);
+        });
+        return;
+    } else if cmd == "check_core_update" {
         let repo = cfg.updates.core_repo.clone();
         let st = store.clone();
         st.set("_updater", "status", Value::String("Checking...".into()));
@@ -860,11 +920,16 @@ fn sync_widget_registry(
         })
         .unwrap_or_else(|| std::path::PathBuf::from("themes"));
     let available_themes = crate::skin::SkinManager::new(themes_root).list_skins();
+    let steamvr_autolaunch = store
+        .get_value("_sys.steamvr_autolaunch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if let Ok(val) = serde_json::to_value(supervisor.unified_settings(
         cfg,
         &i18n,
         &available_languages,
         &available_themes,
+        steamvr_autolaunch,
     )) {
         store.set("_registry", "settings", val);
     }
@@ -946,7 +1011,59 @@ fn publish_settings_to_store(store: &WidgetStateStore, cfg: &AppConfig) {
     store.set_many("settings", map);
 }
 
+static DEBUG_LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+struct ConditionalStderr;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ConditionalStderr {
+    type Writer = ConditionalStderrWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ConditionalStderrWriter {
+            enabled: DEBUG_LOGGING_ENABLED.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct ConditionalStderrWriter {
+    enabled: bool,
+}
+
+impl std::io::Write for ConditionalStderrWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.enabled {
+            return Ok(buf.len());
+        }
+        let _ = std::io::stderr().write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.enabled {
+            let _ = std::io::stderr().flush();
+        }
+        Ok(())
+    }
+}
+
+fn set_debug_console_enabled(enabled: bool) {
+    DEBUG_LOGGING_ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(all(windows, not(debug_assertions)))]
+    unsafe {
+        use windows::Win32::System::Console::{AllocConsole, FreeConsole, GetConsoleWindow};
+        let has_console = !GetConsoleWindow().0.is_null();
+        if enabled && !has_console {
+            let _ = AllocConsole();
+        } else if !enabled && has_console {
+            let _ = FreeConsole();
+        }
+    }
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(ConditionalStderr)
+        .init();
 }

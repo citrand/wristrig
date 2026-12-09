@@ -579,6 +579,7 @@ impl ManagedWidgetSupervisor {
         i18n: &crate::i18n::I18n,
         available_languages: &[String],
         available_themes: &[String],
+        steamvr_autolaunch: bool,
     ) -> Vec<UnifiedSettingItem> {
         let lang_val = if app_cfg.language.eq_ignore_ascii_case("auto") {
             format!("{} ({})", i18n.t("val.auto", "AUTO"), i18n.active_lang.to_uppercase())
@@ -696,6 +697,75 @@ impl ManagedWidgetSupervisor {
                 action_cmd: None,
                 dec_cmd: Some("sys:step_notif_sec:-1".into()),
                 inc_cmd: Some("sys:step_notif_sec:1".into()),
+                options: Vec::new(),
+                select_cmd_prefix: None,
+            },
+            UnifiedSettingItem {
+                section: "GENERAL".into(),
+                label: i18n.t("settings.xsoverlay_bridge", "XSOverlay Alerts"),
+                value: if app_cfg.compat.notification_bridge.websocket_enabled
+                    || app_cfg.compat.notification_bridge.udp_enabled
+                {
+                    i18n.t("val.on", "ON")
+                } else {
+                    i18n.t("val.off", "OFF")
+                },
+                control: "toggle".into(),
+                action_cmd: Some("sys:toggle_xsoverlay_notif".into()),
+                dec_cmd: None,
+                inc_cmd: None,
+                options: Vec::new(),
+                select_cmd_prefix: None,
+            },
+            UnifiedSettingItem {
+                section: "SYSTEM".into(),
+                label: i18n.t("settings.steamvr_autolaunch", "SteamVR Auto-Start"),
+                value: if steamvr_autolaunch {
+                    i18n.t("val.registered", "ON")
+                } else {
+                    i18n.t("val.unregistered", "OFF")
+                },
+                control: "toggle".into(),
+                action_cmd: Some("sys:toggle_steamvr_autolaunch".into()),
+                dec_cmd: None,
+                inc_cmd: None,
+                options: Vec::new(),
+                select_cmd_prefix: None,
+            },
+            UnifiedSettingItem {
+                section: "SYSTEM".into(),
+                label: i18n.t("settings.debug_console", "Debug Log Console"),
+                value: if app_cfg.debug_console {
+                    i18n.t("val.on", "ON")
+                } else {
+                    i18n.t("val.off", "OFF")
+                },
+                control: "toggle".into(),
+                action_cmd: Some("sys:toggle_debug_console".into()),
+                dec_cmd: None,
+                inc_cmd: None,
+                options: Vec::new(),
+                select_cmd_prefix: None,
+            },
+            UnifiedSettingItem {
+                section: "SYSTEM".into(),
+                label: i18n.t("settings.restart_app", "Restart WristRig"),
+                value: i18n.t("val.restart", "RESTART"),
+                control: "cycle".into(),
+                action_cmd: Some("sys:restart_app".into()),
+                dec_cmd: None,
+                inc_cmd: None,
+                options: Vec::new(),
+                select_cmd_prefix: None,
+            },
+            UnifiedSettingItem {
+                section: "SYSTEM".into(),
+                label: i18n.t("settings.quit_app", "Quit WristRig"),
+                value: i18n.t("val.quit", "QUIT"),
+                control: "cycle".into(),
+                action_cmd: Some("sys:quit_app".into()),
+                dec_cmd: None,
+                inc_cmd: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },

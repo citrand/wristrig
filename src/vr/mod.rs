@@ -62,6 +62,7 @@ pub fn spawn_vr_runtime(
     mut skin_override_rx: watch::Receiver<Option<String>>,
     mut hud_notif_rx: mpsc::UnboundedReceiver<NotificationEvent>,
     mut notif_cfg_rx: watch::Receiver<HudNotificationConfig>,
+    mut autolaunch_cmd_rx: watch::Receiver<Option<bool>>,
 ) -> VrRuntimeHandle {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_flag);
@@ -90,6 +91,9 @@ pub fn spawn_vr_runtime(
             ) {
                 Ok(mut b) => {
                     b.set_skin_metrics(canvas_width, canvas_height, renderer.anchor());
+                    let registered = b.is_steamvr_autolaunch();
+                    store.set("_sys", "steamvr_autolaunch", Value::Bool(registered));
+                    let _ = ui_cmd_tx.send(SkinUiCommand::SystemCommand("refresh_settings".to_string()));
                     b
                 }
                 Err(err) => {
@@ -157,6 +161,21 @@ pub fn spawn_vr_runtime(
                 if wrist_override_rx.has_changed().unwrap_or(false) {
                     if let Some(new_wrist) = wrist_override_rx.borrow_and_update().clone() {
                         backend.apply_wrist_config(new_wrist);
+                    }
+                }
+                if autolaunch_cmd_rx.has_changed().unwrap_or(false) {
+                    if let Some(target_enabled) = *autolaunch_cmd_rx.borrow_and_update() {
+                        match backend.set_steamvr_autolaunch(target_enabled) {
+                            Ok(actual) => {
+                                store.set("_sys", "steamvr_autolaunch", Value::Bool(actual));
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "failed to update SteamVR auto-launch registration");
+                                let actual = backend.is_steamvr_autolaunch();
+                                store.set("_sys", "steamvr_autolaunch", Value::Bool(actual));
+                            }
+                        }
+                        let _ = ui_cmd_tx.send(SkinUiCommand::SystemCommand("refresh_settings".to_string()));
                     }
                 }
 

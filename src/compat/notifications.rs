@@ -4,49 +4,70 @@
 //! so they do not conflict with other running VR notification tools.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tracing::{debug, info, warn};
 
 use crate::config::NotificationCompatConfig;
 use crate::events::{AppEvent, NotificationEvent};
 
-/// Spawns optional WebSocket and Legacy UDP compatibility listeners for external VR notifications.
+/// Spawns optional WebSocket and Legacy UDP compatibility listeners for external VR notifications,
+/// supporting live enable/disable toggling from VR Settings without restarting WristRig.
 #[derive(Debug, Clone)]
 pub struct NotificationCompatService {
-    config: NotificationCompatConfig,
+    config: Arc<Mutex<NotificationCompatConfig>>,
+    handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     event_tx: broadcast::Sender<AppEvent>,
 }
 
 impl NotificationCompatService {
     pub fn new(config: NotificationCompatConfig, event_tx: broadcast::Sender<AppEvent>) -> Self {
-        Self { config, event_tx }
+        Self {
+            config: Arc::new(Mutex::new(config)),
+            handles: Arc::new(Mutex::new(Vec::new())),
+            event_tx,
+        }
     }
 
     /// Spawn enabled compatibility listeners onto the Tokio runtime.
     pub fn spawn_if_enabled(&self) {
-        if self.config.websocket_enabled {
-            let port = self.config.websocket_port;
-            let tx = self.event_tx.clone();
-            tokio::spawn(async move {
-                if let Err(err) = run_websocket_listener(port, tx).await {
-                    warn!(port, error = %err, "notification compatibility WebSocket listener exited");
-                }
-            });
-        }
+        let cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
+        self.apply_config(cfg);
+    }
 
-        if self.config.udp_enabled {
-            let port = self.config.udp_port;
-            let tx = self.event_tx.clone();
-            tokio::spawn(async move {
-                if let Err(err) = run_udp_listener(port, tx).await {
-                    warn!(port, error = %err, "notification compatibility UDP listener exited");
-                }
-            });
+    /// Live-reconfigure compatibility listeners (aborts old listeners and spawns newly enabled ones).
+    pub fn apply_config(&self, new_cfg: NotificationCompatConfig) {
+        if let Ok(mut guard) = self.config.lock() {
+            *guard = new_cfg.clone();
+        }
+        if let Ok(mut hs) = self.handles.lock() {
+            for h in hs.drain(..) {
+                h.abort();
+            }
+            if new_cfg.websocket_enabled {
+                let port = new_cfg.websocket_port;
+                let tx = self.event_tx.clone();
+                hs.push(tokio::spawn(async move {
+                    if let Err(err) = run_websocket_listener(port, tx).await {
+                        warn!(port, error = %err, "notification compatibility WebSocket listener exited");
+                    }
+                }));
+            }
+            if new_cfg.udp_enabled {
+                let port = new_cfg.udp_port;
+                let tx = self.event_tx.clone();
+                hs.push(tokio::spawn(async move {
+                    if let Err(err) = run_udp_listener(port, tx).await {
+                        warn!(port, error = %err, "notification compatibility UDP listener exited");
+                    }
+                }));
+            }
         }
     }
 }

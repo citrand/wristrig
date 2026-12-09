@@ -64,13 +64,22 @@ impl Default for AppConfig {
 /// The current shape of the settings file. Raise it together with a step in
 /// `AppConfig::bring_up_to_date` whenever a setting changes its name, unit or meaning, so
 /// people who update keep what they had set.
-pub const SETTINGS_VERSION: u32 = 1;
+pub const SETTINGS_VERSION: u32 = 2;
 
 impl AppConfig {
     /// Carry settings written by an older version over to the current shape. Version 0 is
     /// every file from before the number existed; nothing in it needs converting.
     fn bring_up_to_date(&mut self) {
-        // Future steps go here, oldest first: `if self.settings_version < 2 { ... }`.
+        // Steps run oldest first; add the next one as `if self.settings_version < 3 { ... }`.
+        if self.settings_version < 2 {
+            // Themes moved to a catalog of their own. A settings file saved before that lists
+            // only the app catalog, so the themes would never show up for people who update.
+            for url in default_catalog_urls() {
+                if !self.updates.catalog_urls.contains(&url) {
+                    self.updates.catalog_urls.push(url);
+                }
+            }
+        }
         // A file from a newer version keeps its number: it is read as far as it is understood.
         if self.settings_version < SETTINGS_VERSION {
             self.settings_version = SETTINGS_VERSION;
@@ -210,6 +219,17 @@ mod safe_mode_tests {
         let (cfg, reason) = super::AppConfig::load_or_safe_mode_at(&dir, &dir);
         assert!(reason.is_none());
         assert_eq!((cfg.language.as_str(), cfg.settings_version), ("ja", super::SETTINGS_VERSION));
+
+        // A file saved by 0.1.13 or 0.1.14 names only the app catalog and gains the themes one,
+        // keeping any catalog the user added; a current file is left exactly as it is.
+        let old = r#"{ "settings_version": 1, "updates": { "catalog_urls": ["https://raw.githubusercontent.com/citrand/wristrig/main/registry.json", "https://example.com/mine.json"] } }"#;
+        std::fs::write(dir.join("wristrig.json"), old).unwrap();
+        let urls = super::AppConfig::load_or_safe_mode_at(&dir, &dir).0.updates.catalog_urls;
+        assert_eq!(urls.len(), 3, "{urls:?}");
+        assert!(urls.iter().any(|u| u.contains("wristrig-themes")) && urls.iter().any(|u| u.contains("example.com")));
+        let current = r#"{ "settings_version": 2, "updates": { "catalog_urls": ["https://example.com/only.json"] } }"#;
+        std::fs::write(dir.join("wristrig.json"), current).unwrap();
+        assert_eq!(super::AppConfig::load_or_safe_mode_at(&dir, &dir).0.updates.catalog_urls, ["https://example.com/only.json"]);
         std::fs::write(dir.join("wristrig.json"), r#"{ "settings_version": 99 }"#).unwrap();
         assert_eq!(super::AppConfig::load_or_safe_mode_at(&dir, &dir).0.settings_version, 99);
         let _ = std::fs::remove_dir_all(&dir);

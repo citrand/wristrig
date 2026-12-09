@@ -16,10 +16,10 @@
     {
       "id": "desktop",
       "name": "Desktop",
-      "version": "3.0.0",
+      "version": "3.0.1",
       "author": "citrand",
       "description": "Zero-copy GPU monitor & window capture with integrated VR PWA App creator, favicon auto-fetch, and two-phase click/drag.",
-      "release_notes": "Unified monitor + window capture with zero-process PWA hosting and automatic favicon icons.",
+      "release_notes": "Capture stays stable when a Desktop window is hidden and shown in quick succession.",
       "tags": ["desktop", "monitor", "window", "pwa"],
       "min_wristrig_version": "0.1.0",
       "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-desktop.zip",

@@ -2,7 +2,10 @@ param(
     [string]$Version = "0.1.0",
     [switch]$SkipBuild,
     # Checkout of the themes repository; defaults to the folder next to this one.
-    [string]$ThemesRoot = ""
+    [string]$ThemesRoot = "",
+    # Folder of released app packages (wristrig-<app>.zip). When given, a second zip is made
+    # with those apps unpacked and switched on, for people who want everything ready at once.
+    [string]$AppZipsDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -94,6 +97,40 @@ foreach ($app in @("keyboard", "desktop", "media", "obs")) {
 
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath -Force
 Write-Host "Done! Portable ZIP created: $ZipPath" -ForegroundColor Green
+
+# Full set: the same package with the released apps already in place and switched on.
+if ($AppZipsDir -ne "") {
+    $FullName = "WristRig-v$Version-full-windows-x64"
+    $FullStage = Join-Path $DistDir $FullName
+    $FullZip = Join-Path $DistDir "$FullName.zip"
+    if (Test-Path $FullStage) { Remove-Item -Recurse -Force $FullStage }
+    if (Test-Path $FullZip) { Remove-Item -Force $FullZip }
+    Copy-Item -Recurse -Force $StageDir $FullStage
+    $FullApps = Join-Path $FullStage "apps"
+    Remove-Item -Recurse -Force $FullApps
+    New-Item -ItemType Directory -Force -Path $FullApps | Out-Null
+
+    $ids = @()
+    foreach ($zip in Get-ChildItem -File (Join-Path (Resolve-Path $AppZipsDir).Path "wristrig-*.zip") | Sort-Object Name) {
+        $id = $zip.BaseName.Substring("wristrig-".Length)
+        Expand-Archive -Path $zip.FullName -DestinationPath $FullApps -Force
+        if (-not (Test-Path (Join-Path (Join-Path $FullApps $id) "app.json"))) { throw "$($zip.Name) does not unpack to an $id folder with app.json" }
+        if (-not (Get-ChildItem -File (Join-Path $FullApps $id) -Filter "*.exe")) { throw "$($zip.Name) holds no program" }
+        $ids += $id
+    }
+    if ($ids.Count -eq 0) { throw "No app packages found in $AppZipsDir" }
+
+    # A first start reads wristrig.example.json, so the apps are switched on there.
+    $examplePath = Join-Path $FullStage "wristrig.example.json"
+    $example = [System.IO.File]::ReadAllText($examplePath)
+    $empty = '"enabled": []'
+    if (-not $example.Contains($empty)) { throw "wristrig.example.json has no empty apps.enabled list to fill" }
+    $list = ($ids | ForEach-Object { '"' + $_ + '"' }) -join ", "
+    [System.IO.File]::WriteAllText($examplePath, $example.Replace($empty, '"enabled": [' + $list + ']'))
+
+    Compress-Archive -Path $FullStage -DestinationPath $FullZip -Force
+    Write-Host "Done! Full-set ZIP created: $FullZip ($($ids -join ', '))" -ForegroundColor Green
+}
 
 # Also create individual app ZIPs for GitHub Releases / Catalog if wristrig-widgets exists
 if (Test-Path $WidgetsRoot) {

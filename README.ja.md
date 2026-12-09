@@ -35,6 +35,15 @@
 - Rust ツールチェイン（Edition 2024 / `cargo`）
 - SteamVR（実機 VR オーバーレイ実行時）
 
+### ダウンロード
+
+[Releases](https://github.com/citrand/wristrig/releases/latest) から、次のどちらかを選びます。展開して `wristrig.exe` を実行し、SteamVR の中で左手首の甲を見てください。
+
+- `WristRig-v〇-full-windows-x64.zip` — **フルセット版**。キーボード、デスクトップ、メディア、通知、アラームの各アプリが入っていて、すぐに使えます。
+- `WristRig-v〇-windows-x64.zip` — 通常版。本体とテーマだけが入っています。アプリは 設定 → カタログ から選んで入れます。
+
+どちらも、あとからカタログでアプリやテーマを追加・更新できます。うまく表示されないときは、`%APPDATA%\WristRig\wristrig.log` に起動時の記録が残ります。
+
 ### クイックセットアップ
 
 1. サンプル設定ファイルをコピーします：

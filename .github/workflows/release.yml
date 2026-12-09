@@ -38,12 +38,21 @@ jobs:
       - name: Build Release Binary
         run: cargo build --release
 
+      # The full-set zip carries the released apps, from a fixed release of the apps repository.
+      - name: Download Released Apps
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path app-zips | Out-Null
+          foreach ($app in @("keyboard", "desktop", "media", "notify", "alarm")) {
+            Invoke-WebRequest -Uri "https://github.com/citrand/wristrig-widgets/releases/download/v1.2.0/wristrig-$app.zip" -OutFile "app-zips/wristrig-$app.zip"
+          }
+
       - name: Package Portable ZIP
         shell: pwsh
         run: |
           $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
           $ver = $tag.TrimStart("v")
-          .\scripts\package-release.ps1 -Version $ver -SkipBuild -ThemesRoot bundled-themes
+          .\scripts\package-release.ps1 -Version $ver -SkipBuild -ThemesRoot bundled-themes -AppZipsDir app-zips
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

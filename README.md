@@ -37,6 +37,15 @@ Instead of mimicking a physical wristwatch bezel, WristRig treats the space arou
 - Rust toolchain (Edition 2024 / `cargo`)
 - SteamVR (for live VR overlay runtime)
 
+### Download
+
+Pick one of the two packages from [Releases](https://github.com/citrand/wristrig/releases/latest), unpack it, run `wristrig.exe`, and look at the back of your left wrist in SteamVR.
+
+- `WristRig-v*-full-windows-x64.zip` — the **full set**: the Keyboard, Desktop, Media, Notifications and Alarm apps are included and ready to use.
+- `WristRig-v*-windows-x64.zip` — the standard package: WristRig and its themes only. Add apps from Settings → Catalog.
+
+Apps and themes can be added or updated from the catalog later either way. If nothing appears, `%APPDATA%\WristRig\wristrig.log` holds a record of the start.
+
 ### Quick Setup
 
 1. Copy the example configuration file:

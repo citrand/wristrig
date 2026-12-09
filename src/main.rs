@@ -1205,30 +1205,38 @@ fn init_tracing() {
 struct SingleInstance(#[cfg(windows)] windows::Win32::Foundation::HANDLE);
 
 impl SingleInstance {
+    /// WristRig restarts itself (the Restart button, an update) by starting its successor just
+    /// before it exits, so a start that finds the lock taken waits this long for it to be let
+    /// go. Only a copy that is still running after that is a real second start.
+    const HANDOVER_MS: u32 = 10_000;
+
     fn acquire() -> Option<Self> {
-        Self::acquire_named("WristRig.SingleInstance")
+        Self::acquire_named("WristRig.SingleInstance", Self::HANDOVER_MS)
     }
 
     #[cfg(windows)]
-    fn acquire_named(name: &str) -> Option<Self> {
-        use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-        use windows::Win32::System::Threading::CreateMutexW;
+    fn acquire_named(name: &str, wait_ms: u32) -> Option<Self> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
         let wide: Vec<u16> = format!(r"Local\{name}").encode_utf16().chain([0]).collect();
         unsafe {
             // If the lock cannot be made at all, start anyway: refusing to run is worse.
             let Ok(handle) = CreateMutexW(None, false, windows::core::PCWSTR(wide.as_ptr())) else {
                 return Some(Self(Default::default()));
             };
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                let _ = CloseHandle(handle);
-                return None;
+            // Owned by this thread until the process ends. A holder that exited without
+            // releasing it leaves it abandoned, which is as good as free.
+            let got = WaitForSingleObject(handle, wait_ms);
+            if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
+                return Some(Self(handle));
             }
-            Some(Self(handle))
+            let _ = CloseHandle(handle);
+            None
         }
     }
 
     #[cfg(not(windows))]
-    fn acquire_named(_name: &str) -> Option<Self> {
+    fn acquire_named(_name: &str, _wait_ms: u32) -> Option<Self> {
         Some(Self())
     }
 }
@@ -1238,22 +1246,42 @@ impl Drop for SingleInstance {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
             unsafe {
+                let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
                 let _ = windows::Win32::Foundation::CloseHandle(self.0);
             }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod single_instance_tests {
     use super::SingleInstance;
 
+    // The lock belongs to a thread, so the other "process" is played by another thread.
+    fn try_elsewhere(name: &str, wait_ms: u32) -> bool {
+        let name = name.to_string();
+        std::thread::spawn(move || SingleInstance::acquire_named(&name, wait_ms).is_some()).join().unwrap()
+    }
+
     #[test]
-    fn a_second_holder_is_refused_until_the_first_lets_go() {
-        let name = format!("WristRig.Test.{}", std::process::id());
-        let first = SingleInstance::acquire_named(&name).expect("first");
-        assert!(SingleInstance::acquire_named(&name).is_none());
+    fn a_second_start_is_refused_while_the_first_runs() {
+        let name = format!("WristRig.Test.A.{}", std::process::id());
+        let first = SingleInstance::acquire_named(&name, 0).expect("first");
+        assert!(!try_elsewhere(&name, 50));
         drop(first);
-        assert!(SingleInstance::acquire_named(&name).is_some());
+        assert!(try_elsewhere(&name, 0));
+    }
+
+    #[test]
+    fn a_restart_takes_over_once_the_old_copy_lets_go() {
+        let name = format!("WristRig.Test.B.{}", std::process::id());
+        let old = SingleInstance::acquire_named(&name, 0).expect("old");
+        let successor = {
+            let name = name.clone();
+            std::thread::spawn(move || SingleInstance::acquire_named(&name, 5_000).is_some())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(old);
+        assert!(successor.join().unwrap(), "the successor waits for the old copy and then starts");
     }
 }

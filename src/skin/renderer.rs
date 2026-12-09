@@ -1601,6 +1601,7 @@ impl NativeSkinRenderer {
                 }
             }
         }
+        apply_free_position(&mut s, node);
         s
     }
 
@@ -5009,6 +5010,45 @@ fn collect_node_namespaces(
 }
 
 fn node_visible_if(node: &SkinNode) -> Option<&str> {
+    node_box_props(node)?.visible_if.as_deref()
+}
+
+/// Fallback width for a free-placed leaf node that declares no `w`: an absolutely positioned
+/// box has no flex parent to stretch it, so without this it would collapse to zero width.
+const FREE_PLACED_DEFAULT_WIDTH: f32 = 160.0;
+
+/// Free placement: a node carrying `x` and/or `y` leaves its parent's Flexbox flow and is pinned at
+/// that offset from the parent's top-left corner. Siblings are drawn in declaration order, so a
+/// later sibling overlaps an earlier one. This costs no extra layout work (it is cheaper than flex
+/// resolution) and adds nothing to the per-frame render path.
+fn apply_free_position(s: &mut Style, node: &SkinNode) {
+    let Some(bp) = node_box_props(node) else {
+        return;
+    };
+    if bp.x.is_none() && bp.y.is_none() {
+        return;
+    }
+    s.position = Position::Absolute;
+    s.inset = Rect {
+        left: length(bp.x.unwrap_or(0.0)),
+        top: length(bp.y.unwrap_or(0.0)),
+        right: auto(),
+        bottom: auto(),
+    };
+    s.flex_grow = 0.0;
+    let is_container = matches!(
+        node,
+        SkinNode::Row { .. }
+            | SkinNode::Col { .. }
+            | SkinNode::StateSwitch { .. }
+            | SkinNode::WidgetEmbed { .. }
+    );
+    if !is_container && s.size.width == Dimension::Auto {
+        s.size.width = length(FREE_PLACED_DEFAULT_WIDTH);
+    }
+}
+
+fn node_box_props(node: &SkinNode) -> Option<&BoxProps> {
     let bp = match node {
         SkinNode::Row { box_props, .. }
         | SkinNode::Col { box_props, .. }
@@ -5035,7 +5075,7 @@ fn node_visible_if(node: &SkinNode) -> Option<&str> {
         | SkinNode::Dropdown { box_props, .. } => box_props,
         SkinNode::Spacer { .. } => return None,
     };
-    bp.visible_if.as_deref()
+    Some(bp)
 }
 
 fn value_is_truthy(v: Value) -> bool {
@@ -5208,4 +5248,126 @@ fn flick_labels_for_target(target: &str) -> Option<[&'static str; 5]> {
         "f_sym" => ["、", "。", "？", "！", "・"],
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod free_placement_tests {
+    use super::*;
+
+    fn parse(json: &str) -> SkinNode {
+        serde_json::from_str(json).expect("node json")
+    }
+
+    #[test]
+    fn nodes_without_xy_stay_in_flex_flow() {
+        let node = parse(r#"{"type":"button","label":"A","on_click":"noop","w":80,"h":40}"#);
+        let mut s = Style::default();
+        apply_free_position(&mut s, &node);
+        assert_eq!(s.position, Position::Relative);
+    }
+
+    #[test]
+    fn xy_pins_children_at_parent_offsets_and_allows_overlap() {
+        let parent = parse(
+            r#"{"type":"col","w":400,"h":300,"padding":20,"children":[
+                {"type":"button","label":"A","on_click":"noop","x":30,"y":40,"w":100,"h":50},
+                {"type":"button","label":"B","on_click":"noop","x":60,"y":60,"w":100,"h":50},
+                {"type":"button","label":"C","on_click":"noop","x":10,"y":200,"h":30}
+            ]}"#,
+        );
+        let SkinNode::Col { children, box_props, .. } = &parent else {
+            panic!("expected col");
+        };
+        let mut taffy: TaffyTree<()> = TaffyTree::new();
+        let mut ids = Vec::new();
+        for ch in children {
+            let SkinNode::Button { box_props, .. } = ch else {
+                panic!("expected button");
+            };
+            let mut s = Style {
+                size: Size {
+                    width: box_props.w.map(length).unwrap_or(Dimension::Auto),
+                    height: length(box_props.h.unwrap_or(56.0)),
+                },
+                ..Style::default()
+            };
+            apply_free_position(&mut s, ch);
+            ids.push(taffy.new_leaf(s).unwrap());
+        }
+        let mut ps = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            padding: Rect::length(20.0_f32),
+            ..Style::default()
+        };
+        apply_box_props(&mut ps, box_props);
+        let root = taffy.new_with_children(ps, &ids).unwrap();
+        taffy
+            .compute_layout(
+                root,
+                Size {
+                    width: AvailableSpace::Definite(400.0),
+                    height: AvailableSpace::MaxContent,
+                },
+            )
+            .unwrap();
+
+        // Offsets are measured from the parent's top-left corner, not from its padding.
+        let a = taffy.layout(ids[0]).unwrap();
+        assert_eq!((a.location.x, a.location.y), (30.0, 40.0));
+        assert_eq!((a.size.width, a.size.height), (100.0, 50.0));
+        // The second child is not pushed below the first: free-placed nodes may overlap.
+        let b = taffy.layout(ids[1]).unwrap();
+        assert_eq!((b.location.x, b.location.y), (60.0, 60.0));
+        // A leaf without `w` gets the fallback width instead of collapsing to zero.
+        let c = taffy.layout(ids[2]).unwrap();
+        assert_eq!((c.location.x, c.location.y), (10.0, 200.0));
+        assert_eq!(c.size.width, FREE_PLACED_DEFAULT_WIDTH);
+    }
+
+    /// End to end through the real renderer: a theme whose root is laid out by hand must draw and
+    /// hit-test each part exactly where the theme says, including where two parts overlap.
+    #[test]
+    fn renderer_draws_and_hit_tests_free_placed_parts() {
+        let manifest: SkinManifest = serde_json::from_str(
+            r##"{
+              "schema_version": 3, "id": "free", "name": "Free", "version": "1.0.0",
+              "canvas": { "width": 440, "height": 260 },
+              "colors": { "sky": { "label": "Sky", "accent": "#38bdf8" } },
+              "root": { "type": "col", "w": 440, "h": 260, "card": "bg", "children": [
+                { "type": "text", "x": 28, "y": 22, "text": "{time.hhmm}", "size": 64 },
+                { "type": "button", "x": 28, "y": 188, "w": 180, "h": 46, "label": "A", "on_click": "action:first" },
+                { "type": "button", "x": 150, "y": 200, "w": 120, "h": 40, "label": "B", "on_click": "action:second" }
+              ] },
+              "states": {}
+            }"##,
+        )
+        .expect("manifest");
+        let mut renderer = NativeSkinRenderer::new(manifest, &SkinConfig::default()).expect("renderer");
+        let (w, h, _, out_h) = renderer.render(&WidgetStateStore::new());
+        assert_eq!((w, h), (440, 260));
+        // The panel keeps its declared height even though no child takes part in the flex flow.
+        assert_eq!(out_h, 260);
+
+        let rect = |cmd: &str| {
+            let r = renderer.hit_rects.iter().find(|r| r.command == cmd).expect("hit rect");
+            (r.x, r.y, r.w, r.h)
+        };
+        assert_eq!(rect("action:first"), (28.0, 188.0, 180.0, 46.0));
+        assert_eq!(rect("action:second"), (150.0, 200.0, 120.0, 40.0));
+        // Where the two buttons overlap, the later (upper) one receives the click.
+        assert_eq!(renderer.hit_test(160.0, 210.0).map(|r| r.command.as_str()), Some("action:second"));
+        assert_eq!(renderer.hit_test(40.0, 195.0).map(|r| r.command.as_str()), Some("action:first"));
+    }
+
+    #[test]
+    fn xy_round_trips_and_is_omitted_when_unset() {
+        let placed = parse(r#"{"type":"text","text":"hi","x":12.5,"y":7}"#);
+        let out = serde_json::to_value(&placed).unwrap();
+        assert_eq!(out["x"], 12.5);
+        assert_eq!(out["y"], 7.0);
+        let flowed = parse(r#"{"type":"text","text":"hi"}"#);
+        let out = serde_json::to_value(&flowed).unwrap();
+        assert!(out.get("x").is_none() && out.get("y").is_none());
+    }
 }

@@ -385,6 +385,13 @@ pub struct BoxProps {
     pub h: Option<f32>,
     #[serde(default)]
     pub flex: Option<f32>,
+    /// Free placement: horizontal offset in canvas pixels from the parent's left edge.
+    /// Setting `x` and/or `y` takes the node out of the parent's Flexbox flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    /// Free placement: vertical offset in canvas pixels from the parent's top edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
     /// Optional conditional visibility key (`"widget.flag"` or `"!widget.flag"`).
     #[serde(default)]
     pub visible_if: Option<String>,

@@ -96,7 +96,25 @@ Activate your theme in `wristrig.json` (`"active": "my-theme"`) or select it dir
 
 ## 3. Flexbox Nodes (`root` & `states.<name>`)
 
-No manual `x, y` coordinates are needed. Any node accepts `w`, `h`, `flex`, and **`visible_if`** (`"widget.flag"` or `"!widget.flag"` — hidden nodes collapse automatically).
+Layout is automatic by default: no manual `x, y` coordinates are needed. Any node accepts `w`, `h`, `flex`, and **`visible_if`** (`"widget.flag"` or `"!widget.flag"` — hidden nodes collapse automatically).
+
+### Free Placement (`x`, `y`)
+
+Any node except `spacer` may also carry **`x`** and/or **`y`** (canvas pixels). Such a node leaves its parent's Flexbox flow and is pinned at that offset from the parent's top-left corner (the parent's `padding` does not shift it).
+
+```json
+{ "type": "col", "w": 440, "h": 260, "card": "bg", "children": [
+  { "type": "text",   "x": 28, "y": 22,  "text": "{time.hhmm}", "size": 64 },
+  { "type": "button", "x": 28, "y": 188, "w": 180, "h": 46, "label": "Apps", "on_click": "set_state:apps" }
+] }
+```
+
+- Siblings are drawn in declaration order, so a later sibling overlaps (and receives clicks before) an earlier one.
+- A container whose children are all free-placed has no content size of its own: give it an explicit `w` / `h`.
+- Give free-placed parts an explicit `w` / `h`. A leaf part without `w` falls back to 160 px wide (text and badges size to their content).
+- Free and automatic children can be mixed in one container; the automatic ones are laid out as if the free ones were absent.
+- Free placement costs nothing extra at runtime: it is resolved in the same single layout pass, only on redraw.
+- Requires WristRig 0.1.7 or later (set `"min_wristrig_version": "0.1.7"`); older builds ignore `x` / `y`.
 
 | Node `type` | Key Properties |
 |---|---|

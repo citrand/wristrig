@@ -1161,6 +1161,7 @@ pub fn build_widget_floating_window(
                     h: Some(frame.close_button_h),
                     flex: None,
                     visible_if: None,
+                    ..Default::default()
                 },
                 label: format!("{{_win.{win_key}.curve_label}}"),
                 sublabel: None,
@@ -1178,6 +1179,7 @@ pub fn build_widget_floating_window(
                     h: Some(frame.close_button_h),
                     flex: None,
                     visible_if: None,
+                    ..Default::default()
                 },
                 label: frame.lock_label.clone(),
                 sublabel: None,
@@ -1195,6 +1197,7 @@ pub fn build_widget_floating_window(
                     h: Some(frame.close_button_h),
                     flex: None,
                     visible_if: None,
+                    ..Default::default()
                 },
                 label: frame.close_label.clone(),
                 sublabel: None,
@@ -1249,6 +1252,7 @@ pub fn build_widget_floating_window(
                                     h: Some(9.0),
                                     flex: None,
                                     visible_if: None,
+                                    ..Default::default()
                                 },
                                 value_key: full_key,
                                 color: Some("accent".into()),
@@ -1263,6 +1267,7 @@ pub fn build_widget_floating_window(
                             h: Some(140.0),
                             flex: None,
                             visible_if: None,
+                            ..Default::default()
                         },
                         items_key: full_key,
                         title: Some(key_name.to_uppercase()),
@@ -1305,6 +1310,7 @@ pub fn build_widget_floating_window(
                         h: Some(58.0),
                         flex: Some(1.0),
                         visible_if: None,
+                        ..Default::default()
                     },
                     label: decl.label.clone(),
                     sublabel: None,

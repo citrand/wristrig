@@ -13,6 +13,8 @@ use anyhow::{Context, Result};
 /// Lightweight GPU-ready drawing command emitted by `NativeSkinRenderer`.
 #[derive(Debug, Clone)]
 pub enum UiDrawCmd {
+    SetAdditive(bool),
+    Glow { source: Box<UiDrawCmd>, radius: f32 },
     SoftShadow {
         x: f32,
         y: f32,
@@ -44,6 +46,7 @@ pub enum UiDrawCmd {
         y: f32,
         size: f32,
         mono: bool,
+        layout: Option<super::fonts::TextLayout>,
         rgba: [u8; 4],
     },
     Icon {
@@ -61,6 +64,30 @@ pub enum UiDrawCmd {
         h: f32,
         opacity: f32,
         fit: ImageFit,
+        /// Fill the picture's alpha shape with this colour instead of showing its own colours.
+        tint: Option<[u8; 4]>,
+        /// Corner radius in pixels; ignored together with `tint`.
+        radius: f32,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        width: f32,
+        round: bool,
+        rgba: [u8; 4],
+    },
+    /// Part of a circle: `start_deg` clockwise from the top, covering `sweep_deg`.
+    Arc {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        thickness: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        round: bool,
+        rgba: [u8; 4],
     },
     Ring {
         cx: f32,
@@ -95,6 +122,11 @@ pub enum UiDrawCmd {
         h: f32,
     },
     PopClip,
+}
+
+fn arc_endpoint(cx: f32, cy: f32, radius: f32, degrees: f32) -> (f32, f32) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    (cx + radius * sin, cy - radius * cos)
 }
 
 /// How a picture is placed in its box when their proportions differ.
@@ -190,6 +222,9 @@ pub struct D2dGpuSurface {
     d3d_context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     d2d_factory: windows::Win32::Graphics::Direct2D::ID2D1Factory1,
     d2d_context: windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    glow_context: windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    blur: windows::Win32::Graphics::Direct2D::ID2D1Effect,
+    round_cap: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
     solid_brush: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     dwrite_factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     formats: HashMap<(u8, u32), windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>,
@@ -207,10 +242,6 @@ impl D2dGpuSurface {
         d3d_device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
         d3d_context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     ) -> Result<Self> {
-        use windows::Win32::Graphics::Direct2D::{
-            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory1,
-        };
         use windows::Win32::Graphics::DirectWrite::{
             DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
         };
@@ -232,6 +263,14 @@ impl D2dGpuSurface {
                 .context("ID2D1Device::CreateDeviceContext failed")?;
             d2d_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
+            use windows::Win32::Graphics::Direct2D::*;
+            let glow_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            glow_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let blur = d2d_context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            let round_cap = ID2D1Factory::CreateStrokeStyle(&d2d_factory, &D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, miterLimit: 1.0,
+                ..Default::default()
+            }, None)?;
             let solid_brush = d2d_context
                 .CreateSolidColorBrush(
                     &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
@@ -252,6 +291,7 @@ impl D2dGpuSurface {
                 d3d_context,
                 d2d_factory,
                 d2d_context,
+                glow_context, blur, round_cap,
                 solid_brush,
                 dwrite_factory,
                 formats: HashMap::new(),
@@ -421,6 +461,127 @@ impl D2dGpuSurface {
         loaded
     }
 
+    fn draw_light(&mut self, dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, cmd: &UiDrawCmd) -> Result<()> {
+        use windows::Win32::Graphics::Direct2D::{*, Common::*};
+        let brush = self.solid_brush.clone();
+        unsafe {
+            match cmd {
+                UiDrawCmd::Text {
+                    text,
+                    x,
+                    y,
+                    size,
+                    mono,
+                    layout,
+                    rgba,
+                } => {
+                    if rgba[3] == 0 || text.is_empty() {
+                        return Ok(());
+                    }
+                    if let Some(layout) = layout {
+                        brush.SetColor(&rgba_to_d2d(*rgba));
+                        let mut origin = D2D1_ELLIPSE::default().point;
+                        origin.X = *x;
+                        origin.Y = y - size * 0.14;
+                        dc.DrawTextLayout(origin, &layout.raw, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    } else if let Ok(fmt) = self.get_text_format(if *mono { 1 } else { 0 }, *size) {
+                        brush.SetColor(&rgba_to_d2d(*rgba));
+                        let utf16: Vec<u16> = text.encode_utf16().collect();
+                        let layout_rect = D2D_RECT_F {
+                            left: *x,
+                            top: y - size * 0.14,
+                            right: (self.width as f32).max(x + 2000.0),
+                            bottom: y + size * 1.5,
+                        };
+                        dc.DrawText(
+                            &utf16,
+                            &fmt,
+                            &layout_rect,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+                UiDrawCmd::Line { x1, y1, x2, y2, width, round, rgba } => {
+                    if rgba[3] > 0 {
+                        let mut p0 = D2D1_ELLIPSE::default().point;
+                        p0.X = *x1;
+                        p0.Y = *y1;
+                        let mut p1 = D2D1_ELLIPSE::default().point;
+                        p1.X = *x2;
+                        p1.Y = *y2;
+                        brush.SetColor(&rgba_to_d2d(*rgba));
+                        dc.DrawLine(p0, p1, &brush, width.max(0.5), round.then_some(&self.round_cap));
+                    }
+                }
+                UiDrawCmd::Arc { cx, cy, r, thickness, start_deg, sweep_deg, round, rgba } => {
+                    let sweep = sweep_deg.clamp(-360.0, 360.0);
+                    if rgba[3] == 0 || sweep == 0.0 { return Ok(()); }
+                    brush.SetColor(&rgba_to_d2d(*rgba));
+                    let stroke = thickness.max(0.5);
+                    let mut ellipse = D2D1_ELLIPSE::default();
+                    ellipse.point.X = *cx;
+                    ellipse.point.Y = *cy;
+                    ellipse.radiusX = *r;
+                    ellipse.radiusY = *r;
+                    if sweep.abs() == 360.0 {
+                        dc.DrawEllipse(&ellipse, &brush, stroke, None);
+                    } else {
+                        let point = |degrees| {
+                            let mut pt = ellipse.point;
+                            (pt.X, pt.Y) = arc_endpoint(*cx, *cy, *r, degrees);
+                            pt
+                        };
+                        let path = self.d2d_factory.CreatePathGeometry()?;
+                        let sink = path.Open()?;
+                        sink.BeginFigure(point(*start_deg), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: point(start_deg + sweep),
+                            size: D2D_SIZE_F { width: *r, height: *r },
+                            rotationAngle: 0.0,
+                            sweepDirection: if sweep > 0.0 { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
+                            arcSize: if sweep.abs() > 180.0 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink.Close()?;
+                        dc.DrawGeometry(&path, &brush, stroke, round.then_some(&self.round_cap));
+                    }
+                }
+                _ => unreachable!("only text, lines and arcs are glow sources"),
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_glow(&mut self, source: &UiDrawCmd, radius: f32) -> Result<()> {
+        use windows::Win32::Graphics::Direct2D::{*, Common::*};
+        unsafe {
+            // Record in panel coordinates without the transition transform or clip.
+            // Both apply once when the blurred image is composited onto the panel.
+            let recorder = self.glow_context.clone();
+            let commands = recorder.CreateCommandList()?;
+            recorder.SetTarget(&commands);
+            recorder.BeginDraw();
+            let recorded = self.draw_light(&recorder, source);
+            let finished = recorder.EndDraw(None, None);
+            recorder.SetTarget(None);
+            recorded?;
+            finished?;
+            commands.Close()?;
+            let sigma = radius / 3.0;
+            self.blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_ne_bytes())?;
+            self.blur.SetInput(0, &commands, true);
+            let dc = &self.d2d_context;
+            // SOURCE_OVER honors the current primitive blend and the effect's local bounds.
+            dc.DrawImage(&self.blur.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            self.blur.SetInput(0, None, true);
+        }
+        Ok(())
+    }
+
     /// Execute all `UiDrawCmd` directly on the GPU and return the raw `ID3D11Texture2D*` for OpenVR.
     pub fn render_commands(
         &mut self,
@@ -451,8 +612,13 @@ impl D2dGpuSurface {
             let mut transforms: Vec<[f32; 6]> = Vec::new();
             let mut open_clips = 0usize;
 
+            let mut result = Ok(());
             for cmd in cmds {
                 match cmd {
+                    UiDrawCmd::SetAdditive(add) => {
+                        use windows::Win32::Graphics::Direct2D::{D2D1_PRIMITIVE_BLEND_ADD, D2D1_PRIMITIVE_BLEND_SOURCE_OVER};
+                        dc.SetPrimitiveBlend(if *add { D2D1_PRIMITIVE_BLEND_ADD } else { D2D1_PRIMITIVE_BLEND_SOURCE_OVER });
+                    }
                     UiDrawCmd::PushTransform { m } => {
                         let current = transforms.last().copied().unwrap_or(IDENTITY);
                         let combined = mul_affine(*m, current);
@@ -574,35 +740,13 @@ impl D2dGpuSurface {
                             dc.FillEllipse(&ell, &brush);
                         }
                     }
-                    UiDrawCmd::Text {
-                        text,
-                        x,
-                        y,
-                        size,
-                        mono,
-                        rgba,
-                    } => {
-                        if rgba[3] == 0 || text.is_empty() {
-                            continue;
-                        }
-                        if let Ok(fmt) = self.get_text_format(if *mono { 1 } else { 0 }, *size) {
-                            brush.SetColor(&rgba_to_d2d(*rgba));
-                            let utf16: Vec<u16> = text.encode_utf16().collect();
-                            let layout_rect = D2D_RECT_F {
-                                left: *x,
-                                top: y - size * 0.14,
-                                right: (width as f32).max(x + 2000.0),
-                                bottom: y + size * 1.5,
-                            };
-                            dc.DrawText(
-                                &utf16,
-                                &fmt,
-                                &layout_rect,
-                                &brush,
-                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
+                    UiDrawCmd::Text { .. } | UiDrawCmd::Arc { .. } | UiDrawCmd::Line { .. } => {
+                        result = self.draw_light(&dc, cmd);
+                        if result.is_err() { break; }
+                    }
+                    UiDrawCmd::Glow { source, radius } => {
+                        result = self.draw_glow(source, *radius);
+                        if result.is_err() { break; }
                     }
                     UiDrawCmd::Icon {
                         name,
@@ -642,6 +786,8 @@ impl D2dGpuSurface {
                         h,
                         opacity,
                         fit,
+                        tint,
+                        radius,
                     } => {
                         if *opacity <= 0.01 {
                             continue;
@@ -651,6 +797,42 @@ impl D2dGpuSurface {
                             let (s, d) = fit_rects(*fit, size.width, size.height, *x, *y, *w, *h);
                             let src = D2D_RECT_F { left: s[0], top: s[1], right: s[2], bottom: s[3] };
                             let dst = D2D_RECT_F { left: d[0], top: d[1], right: d[2], bottom: d[3] };
+                            if let Some(tint) = tint {
+                                // The picture's alpha is the stencil, the brush the ink.
+                                use windows::Win32::Graphics::Direct2D::{
+                                    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                                };
+                                let mut ink = *tint;
+                                ink[3] = (ink[3] as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
+                                brush.SetColor(&rgba_to_d2d(ink));
+                                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                                windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::FillOpacityMask(
+                                    &dc,
+                                    &bmp,
+                                    &brush,
+                                    D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                                    Some(&dst),
+                                    Some(&src),
+                                );
+                                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                continue;
+                            }
+                            if *radius > 0.5 {
+                                // A bitmap brush stretched onto the box fills a rounded rectangle.
+                                use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+                                if let Ok(picture) = ID2D1RenderTarget::CreateBitmapBrush(&dc, &bmp, None, None) {
+                                    let sx = (d[2] - d[0]) / (s[2] - s[0]).max(1.0);
+                                    let sy = (d[3] - d[1]) / (s[3] - s[1]).max(1.0);
+                                    let m = [sx, 0.0, 0.0, sy, d[0] - s[0] * sx, d[1] - s[1] * sy];
+                                    picture.SetTransform(m.as_ptr() as *const _);
+                                    picture.SetOpacity(opacity.clamp(0.0, 1.0));
+                                    let r = radius.min((d[2] - d[0]).min(d[3] - d[1]) * 0.5);
+                                    let rounded = D2D1_ROUNDED_RECT { rect: dst, radiusX: r, radiusY: r };
+                                    dc.FillRoundedRectangle(&rounded, &picture);
+                                    continue;
+                                }
+                            }
                             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
                                 &dc,
                                 &bmp,
@@ -751,9 +933,11 @@ impl D2dGpuSurface {
                 dc.PopAxisAlignedClip();
             }
             dc.SetTransform(IDENTITY.as_ptr() as *const _);
+            dc.SetPrimitiveBlend(windows::Win32::Graphics::Direct2D::D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
 
             dc.EndDraw(None, None)
                 .context("ID2D1DeviceContext::EndDraw failed")?;
+            result?;
             self.d3d_context.Flush();
         }
 
@@ -791,9 +975,76 @@ fn rgba_to_d2d(rgba: [u8; 4]) -> windows::Win32::Graphics::Direct2D::Common::D2D
     }
 }
 
+/// Read back the real panel texture, retaining its premultiplied alpha for pixel tests.
+#[cfg(all(test, windows))]
+pub(crate) fn render_test_pixels(w: u32, h: u32, cmds: &[UiDrawCmd]) -> Result<image::RgbaImage> {
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*};
+    unsafe {
+        let (mut device, mut context) = (None, None);
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+        let device = device.context("missing WARP device")?;
+        let context = context.context("missing WARP context")?;
+        let mut panel = D2dGpuSurface::new(device.clone(), context.clone())?;
+        panel.render_commands(w, h, cmds)?;
+        let tex = panel.target_tex.as_ref().unwrap();
+        let mut desc = Default::default();
+        tex.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.BindFlags = 0;
+        let mut staging = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.context("missing readback texture")?;
+        context.CopyResource(&staging, tex);
+        let mut mapped = Default::default();
+        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let pixels = image::RgbaImage::from_fn(w, h, |x, y| {
+            let offset = y as usize * mapped.RowPitch as usize + x as usize * 4;
+            let bgra = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(offset), 4);
+            image::Rgba([bgra[2], bgra[1], bgra[0], bgra[3]])
+        });
+        context.Unmap(&staging, 0);
+        Ok(pixels)
+    }
+}
+
 #[cfg(test)]
 mod image_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn additive_pixels_and_blurred_caps_on_clear_texture() {
+        let line = |y, color| UiDrawCmd::Line {
+            x1: 20.0, x2: 68.0, y1: y, y2: y, width: 6.0, round: false, rgba: color,
+        };
+        let cmds = [UiDrawCmd::SetAdditive(true), line(12.0, [255, 0, 0, 90]),
+            line(12.0, [0, 255, 0, 100]), UiDrawCmd::SetAdditive(false),
+            UiDrawCmd::Glow { source: Box::new(line(40.0, [255; 4])), radius: 15.0 }];
+        let pixels = render_test_pixels(90, 60, &cmds).unwrap();
+        assert_eq!(pixels.get_pixel(30, 12).0, [90, 100, 0, 190]);
+        assert_eq!(pixels.get_pixel(0, 0).0, [0; 4]);
+        assert!(pixels.get_pixel(17, 40)[3] > 0, "halo extends beyond butt cap");
+        let profile: Vec<_> = (41..51).map(|y| pixels.get_pixel(35, y)[3]).collect();
+        assert!(profile.windows(2).all(|pair| pair[0] > pair[1]), "{profile:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn signed_arcs_have_continuous_ink_and_distinct_caps() {
+        let arc = |cx, round| UiDrawCmd::Arc {
+            cx, cy: 30.0, r: 18.0, thickness: 8.0, start_deg: 0.0, sweep_deg: -270.0, round, rgba: [255; 4],
+        };
+        let pixels = render_test_pixels(116, 60, &[arc(28.0, false), arc(86.0, true)]).unwrap();
+        for deg in (2..269).step_by(3) {
+            let (x, y) = arc_endpoint(28.0, 30.0, 18.0, -(deg as f32));
+            assert!(pixels.get_pixel(x as u32, y as u32)[3] > 245, "gap at {deg} degrees");
+        }
+        assert_eq!(pixels.get_pixel(30, 12)[3], 0);
+        assert!(pixels.get_pixel(88, 12)[3] > 230);
+        assert_eq!(pixels.get_pixel(99, 17)[3], 0, "the omitted quarter is clear");
+    }
 
     #[test]
     fn cover_crops_the_picture_and_contain_shrinks_the_box() {

@@ -103,6 +103,17 @@ enum WidgetInboundMessage {
         data: Map<String, Value>,
     },
     RescanApps,
+    /// Text typed for a field of another app (sent by the keyboard app). Delivered to app
+    /// `to` as a `ui_event` with `event: "text_input"`, the field as `target`, and
+    /// `{ "text": ..., "done": ... }` as value; `done` is true when the user pressed Enter.
+    TextInput {
+        to: String,
+        target: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        done: bool,
+    },
 }
 
 /// Outbound JSON message sent from WristRig to a connected Widget.
@@ -404,6 +415,17 @@ async fn run_ws_server(
                         }
                         Ok(WidgetInboundMessage::RescanApps) => {
                             let _ = event_tx.send(crate::events::AppEvent::RescanApps);
+                        }
+                        Ok(WidgetInboundMessage::TextInput { to, target, text, done }) => {
+                            // Only a registered app may type, and only into a valid app id.
+                            if registered_id.is_some() && is_valid_widget_id(&to) {
+                                router.send_ui_event_with_value(
+                                    &to,
+                                    "text_input",
+                                    &target,
+                                    Some(serde_json::json!({ "text": text, "done": done })),
+                                );
+                            }
                         }
                         Err(err) => {
                             let err_msg = serde_json::json!({

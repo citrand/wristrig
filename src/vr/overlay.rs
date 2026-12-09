@@ -153,6 +153,12 @@ impl FloatingOverlaySlot {
     }
 }
 
+/// The main panel and every floating window share one sort order, so SteamVR draws them
+/// back to front by distance. With different orders the higher one is painted over the other
+/// wherever they overlap, even when it is the farther of the two: a menu behind the wrist then
+/// smears its translucent background across the panel in front of it.
+const WINDOW_SORT_ORDER: u32 = 10;
+
 struct FloatingOverlaySlot {
     handle: VROverlayHandle_t,
     world_transform: HmdMatrix34_t,
@@ -179,6 +185,8 @@ struct FloatingOverlaySlot {
     video_aspect: f32,
     video_shared_handle: u64,
     video_failed_handle: u64,
+    /// The video overlay was hidden because its picture went away; show it with the next one.
+    video_blanked: bool,
     video_widget_id: Option<String>,
     video_target: Option<String>,
     #[cfg(target_os = "windows")]
@@ -362,7 +370,7 @@ impl OpenVrOverlayBackend {
             let ov = &*self.client.overlay;
             let _ = (ov.SetOverlayWidthInMeters)(self.handle, self.config.mount_width());
             let _ = (ov.SetOverlayCurvature)(self.handle, self.config.curvature.clamp(0.0, 1.0));
-            let _ = (ov.SetOverlaySortOrder)(self.handle, 10);
+            let _ = (ov.SetOverlaySortOrder)(self.handle, WINDOW_SORT_ORDER);
             // Keep InputMethod = None so SteamVR's built-in laser never triggers AFK in VRChat.
             let _ = (ov.SetOverlayInputMethod)(self.handle, VR_OVERLAY_INPUT_METHOD_NONE);
             // tiny-skia outputs premultiplied RGBA8, so mark premultiplied to prevent dark fringes.
@@ -560,7 +568,7 @@ impl OpenVrOverlayBackend {
             let ov = &*self.client.overlay;
             let _ = (ov.SetOverlayWidthInMeters)(handle, width_meters.clamp(0.12, 1.2));
             let _ = (ov.SetOverlayCurvature)(handle, curvature.clamp(0.0, 1.0));
-            let _ = (ov.SetOverlaySortOrder)(handle, 15);
+            let _ = (ov.SetOverlaySortOrder)(handle, WINDOW_SORT_ORDER);
             let _ = (ov.SetOverlayInputMethod)(handle, VR_OVERLAY_INPUT_METHOD_NONE);
             let _ = (ov.SetOverlayFlag)(handle, VR_OVERLAY_FLAG_IS_PREMULTIPLIED, true);
             let _ = (ov.SetOverlayTransformAbsolute)(
@@ -605,6 +613,7 @@ impl OpenVrOverlayBackend {
                 video_aspect: 9.0 / 16.0,
                 video_shared_handle: 0,
                 video_failed_handle: 0,
+                video_blanked: false,
                 video_widget_id: None,
                 video_target: None,
                 #[cfg(target_os = "windows")]
@@ -858,6 +867,7 @@ impl OpenVrOverlayBackend {
                     let _ = (ov.HideOverlay)(vh);
                     let _ = (ov.ClearOverlayTexture)(vh);
                 }
+                slot.video_blanked = true;
             }
             slot.video_shared_handle = 0;
             slot.video_failed_handle = 0;
@@ -991,7 +1001,16 @@ impl OpenVrOverlayBackend {
                     eColorSpace: COLOR_SPACE_AUTO,
                 };
                 unsafe {
-                    let _ = ((*self.client.overlay).SetOverlayTexture)(vh, &vr_tex);
+                    let ov = &*self.client.overlay;
+                    let _ = (ov.SetOverlayTexture)(vh, &vr_tex);
+                    // An app may withdraw its picture and offer it again (a window closed and
+                    // reopened at once): the overlay hidden for the gap has to come back.
+                    if slot.video_blanked {
+                        slot.video_blanked = false;
+                        if !slot.hidden {
+                            let _ = (ov.ShowOverlay)(vh);
+                        }
+                    }
                 }
             }
         }

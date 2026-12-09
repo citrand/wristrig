@@ -9,6 +9,7 @@ mod datefmt;
 mod events;
 mod i18n;
 mod netbind;
+mod safe_mode;
 mod skin;
 mod vr;
 mod widgets;
@@ -29,16 +30,23 @@ use crate::events::{AppEvent, NotificationEvent};
 use crate::skin::SkinManager;
 use crate::skin::renderer::SkinUiCommand;
 use crate::vr::spawn_vr_runtime;
-use crate::widgets::manager::ManagedWidgetSupervisor;
+use crate::widgets::manager::{
+    ManagedWidgetSupervisor, NOTIFICATION_DURATION_RANGE, OPACITY_PERCENT_RANGE,
+};
 use crate::widgets::poller::{apply_response_map, spawn_outbound_pollers};
 use crate::widgets::protocol::{RuntimeDiscoveryFile, WidgetRouter, spawn_widget_servers};
 use crate::widgets::store::WidgetStateStore;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // A second copy would fight the first over the overlay, the ports and the settings file.
+    let Some(_single_instance) = SingleInstance::acquire() else {
+        eprintln!("WristRig is already running.");
+        return Ok(());
+    };
     catalog::cleanup_previous_update_binary();
 
-    let config = AppConfig::load_default()?;
+    let (mut config, mut safe_reason) = AppConfig::load_or_safe_mode();
     let cli_debug = std::env::args().any(|a| a == "--debug" || a == "--console");
     set_debug_console_enabled(config.debug_console || cli_debug);
     init_tracing();
@@ -80,7 +88,21 @@ async fn main() -> Result<()> {
         app_root.join("skins")
     };
     let skin_manager = SkinManager::new(&themes_root);
-    let manifest = skin_manager.load_manifest(&config.skin.active)?;
+    // A missing or broken theme must not stop the app: fall back to the built-in one.
+    let manifest = match skin_manager.load_manifest(&config.skin.active) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            warn!(theme = %config.skin.active, error = %format!("{err:#}"), "theme could not be loaded, starting in safe mode");
+            safe_reason.get_or_insert(safe_mode::Reason::Theme { id: config.skin.active.clone() });
+            config.skin.active = safe_mode::THEME_ID.to_string();
+            safe_mode::theme()
+        }
+    };
+    if config.skin.active == safe_mode::THEME_ID {
+        let reason = safe_reason.unwrap_or(safe_mode::Reason::StillActive);
+        warn!(?reason, "running in safe mode");
+        safe_mode::publish(&store, &crate::i18n::I18n::load(&locales_root, &config.language), &reason);
+    }
     info!(
         id = %manifest.id,
         version = %manifest.version,
@@ -267,9 +289,16 @@ async fn main() -> Result<()> {
                 }
                 SkinUiCommand::ThemeChanged(theme) => {
                     info!(theme = %theme, "skin theme changed");
-                    if let Ok(cfg) = cfg_cmd.lock() {
+                    if let Ok(mut cfg) = cfg_cmd.lock() {
                         if let Ok(m) = skin_mgr_cmd.load_manifest(&cfg.skin.active) {
                             router_cmd.set_active_theme(build_theme_snapshot(&m, &theme));
+                        }
+                        // Keep the chosen colour for the next start.
+                        if cfg.skin.theme != theme {
+                            cfg.skin.theme = theme.clone();
+                            if let Err(err) = cfg.save_user_config() {
+                                warn!(error = %err, "failed to save the chosen colour");
+                            }
                         }
                     }
                 }
@@ -820,7 +849,7 @@ fn handle_system_command(
                 router.update_saved_setting(widget_id, key, val.clone());
                 router.send_ui_event_with_value(widget_id, "setting_changed", key, Some(val));
                 widgets_changed = true;
-                info!(widget = %widget_id, key = %key, value = %val_str, "updated widget setting (select)");
+                info!(widget = %widget_id, key = %key, value = %val_str, "updated widget setting (set)");
             }
         }
     } else if let Some(rest) = cmd.strip_prefix("widget_setting_step:") {
@@ -890,10 +919,29 @@ fn handle_system_command(
             cfg.notifications.position = pos.to_lowercase();
             notif_changed = true;
         }
+    } else if let Some(value) = cmd.strip_prefix("preview_wrist_opacity_percent:") {
+        // Sent while the slider is dragged: show it, but leave saving to the release.
+        if let Some(percent) = value.parse().ok().and_then(|v| OPACITY_PERCENT_RANGE.snap(v)) {
+            cfg.wrist.opacity = (percent / 100.0) as f32;
+            let _ = wrist_override_tx.send(Some(cfg.wrist.clone()));
+            publish_settings_to_store(store, &cfg);
+        }
+    } else if let Some(value) = cmd.strip_prefix("set_wrist_opacity_percent:") {
+        if let Some(percent) = value.parse().ok().and_then(|v| OPACITY_PERCENT_RANGE.snap(v)) {
+            cfg.wrist.opacity = (percent / 100.0) as f32;
+            wrist_changed = true;
+        }
+    } else if let Some(value) = cmd.strip_prefix("set_notif_sec:") {
+        if let Some(seconds) = value.parse().ok().and_then(|v| NOTIFICATION_DURATION_RANGE.snap(v)) {
+            cfg.notifications.duration_sec = seconds as f32;
+            notif_changed = true;
+        }
     } else if let Some(delta_str) = cmd.strip_prefix("step_notif_sec:") {
         if let Ok(delta) = delta_str.parse::<f32>() {
-            cfg.notifications.duration_sec =
-                (cfg.notifications.duration_sec + delta).clamp(2.0, 12.0);
+            cfg.notifications.duration_sec = (cfg.notifications.duration_sec + delta).clamp(
+                NOTIFICATION_DURATION_RANGE.min as f32,
+                NOTIFICATION_DURATION_RANGE.max as f32,
+            );
             notif_changed = true;
         }
     } else if let Some(rest) = cmd.strip_prefix("wrist_nudge:") {
@@ -948,9 +996,9 @@ fn build_theme_snapshot(manifest: &crate::skin::SkinManifest, color_name: &str) 
         .get(color_name)
         .or_else(|| manifest.themes.get(&manifest.default_theme))
         .or_else(|| manifest.themes.values().next());
-    let accent = preset.map(|p| p.accent.as_str()).unwrap_or("#38bdf8");
+    let accent = preset.map(|p| if p.accent.is_empty() { "#22d3ee" } else { p.accent.as_str() }).unwrap_or("#38bdf8");
     let st = &manifest.style;
-    serde_json::json!({
+    let mut snapshot = serde_json::json!({
         "theme": manifest.id,
         "theme_name": manifest.name,
         "color": color_name,
@@ -966,7 +1014,12 @@ fn build_theme_snapshot(manifest: &crate::skin::SkinManifest, color_name: &str) 
             "success": st.success_color,
             "danger": st.danger_color,
         },
-    })
+    });
+    if let Some(preset) = preset.filter(|p| !p.palette.is_empty()) {
+        snapshot["colors"].as_object_mut().unwrap()
+            .extend(crate::skin::renderer::preset_color_overrides(st, preset));
+    }
+    snapshot
 }
 
 fn sync_widget_registry(
@@ -976,10 +1029,10 @@ fn sync_widget_registry(
     locales_root: &std::path::Path,
 ) {
     let i18n = crate::i18n::I18n::load(locales_root, &cfg.language);
-    if let Ok(val) = serde_json::to_value(supervisor.registry_widgets(&cfg.widgets)) {
+    if let Ok(val) = serde_json::to_value(supervisor.registry_widgets(&cfg.widgets, &i18n.active_lang)) {
         store.set("_registry", "widgets", val);
     }
-    if let Ok(val) = serde_json::to_value(supervisor.active_slot_items(&cfg.widgets)) {
+    if let Ok(val) = serde_json::to_value(supervisor.active_slot_items(&cfg.widgets, &i18n.active_lang)) {
         store.set("_registry", "widget_actions", val);
     }
     let available_languages = crate::i18n::I18n::list_available(locales_root);
@@ -1146,4 +1199,61 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_writer(ConditionalStderr)
         .init();
+}
+
+/// Held for the life of the process; a second WristRig finds it taken and exits.
+struct SingleInstance(#[cfg(windows)] windows::Win32::Foundation::HANDLE);
+
+impl SingleInstance {
+    fn acquire() -> Option<Self> {
+        Self::acquire_named("WristRig.SingleInstance")
+    }
+
+    #[cfg(windows)]
+    fn acquire_named(name: &str) -> Option<Self> {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows::Win32::System::Threading::CreateMutexW;
+        let wide: Vec<u16> = format!(r"Local\{name}").encode_utf16().chain([0]).collect();
+        unsafe {
+            // If the lock cannot be made at all, start anyway: refusing to run is worse.
+            let Ok(handle) = CreateMutexW(None, false, windows::core::PCWSTR(wide.as_ptr())) else {
+                return Some(Self(Default::default()));
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn acquire_named(_name: &str) -> Option<Self> {
+        Some(Self())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod single_instance_tests {
+    use super::SingleInstance;
+
+    #[test]
+    fn a_second_holder_is_refused_until_the_first_lets_go() {
+        let name = format!("WristRig.Test.{}", std::process::id());
+        let first = SingleInstance::acquire_named(&name).expect("first");
+        assert!(SingleInstance::acquire_named(&name).is_none());
+        drop(first);
+        assert!(SingleInstance::acquire_named(&name).is_some());
+    }
 }

@@ -44,6 +44,7 @@ Instead of mimicking a physical wristwatch bezel, WristRig treats the space arou
    cp wristrig.example.json wristrig.json
    ```
 2. Edit `wristrig.json` to customize your target hand, gaze angles, skin/theme, actions, and optional compatibility listeners.
+   Released builds keep `wristrig.json` in `%APPDATA%\WristRig`, so settings survive unpacking a new version into another folder; a file found next to the executable is carried over on first start. If the settings or the chosen theme cannot be loaded, WristRig starts in a built-in safe mode instead of failing.
 3. Build and check the project:
    ```sh
    cargo check

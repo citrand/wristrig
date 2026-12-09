@@ -4,35 +4,49 @@
     {
       "id": "keyboard",
       "name": "Keyboard",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "author": "citrand",
       "description": "Standard Tenkeyless (TKL) + compact Japanese Flick VR keyboard with externalized US/JIS layouts, Copy/Paste, and VRChat OSC.",
-      "release_notes": "Added key sounds with a choice of sound type, volume, and an optional hover sound, all adjustable in the app settings.",
-      "tags": ["keyboard", "input", "flick", "osc"],
-      "min_wristrig_version": "0.1.0",
+      "release_notes": "Types into text fields of other apps (for example the web address when creating a PWA in Desktop). Needs WristRig 0.1.14.",
+      "tags": [
+        "keyboard",
+        "input",
+        "flick",
+        "osc"
+      ],
+      "min_wristrig_version": "0.1.14",
       "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-keyboard.zip",
       "sha256": ""
     },
     {
       "id": "desktop",
       "name": "Desktop",
-      "version": "3.0.1",
+      "version": "3.1.0",
       "author": "citrand",
       "description": "Zero-copy GPU monitor & window capture with integrated VR PWA App creator, favicon auto-fetch, and two-phase click/drag.",
-      "release_notes": "Capture stays stable when a Desktop window is hidden and shown in quick succession.",
-      "tags": ["desktop", "monitor", "window", "pwa"],
-      "min_wristrig_version": "0.1.0",
+      "release_notes": "The PWA web address is typed with the Keyboard app. The browser is now a setting and defaults to the Windows default browser. Needs WristRig 0.1.14.",
+      "tags": [
+        "desktop",
+        "monitor",
+        "window",
+        "pwa"
+      ],
+      "min_wristrig_version": "0.1.14",
       "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-desktop.zip",
       "sha256": ""
     },
     {
       "id": "media",
       "name": "Media",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "citrand",
       "description": "Windows SMTC media controller, master volume deck, and inline Now Playing Home Screen widget.",
-      "release_notes": "Initial release with inline Now Playing Home Screen embed.",
-      "tags": ["media", "audio", "music"],
+      "release_notes": "Volume is a slider, and the previous / next buttons use symbols every theme font can show.",
+      "tags": [
+        "media",
+        "audio",
+        "music"
+      ],
       "min_wristrig_version": "0.1.0",
       "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-media.zip",
       "sha256": ""
@@ -44,7 +58,11 @@
       "author": "citrand",
       "description": "OBS Studio WebSocket v5 remote control for streaming, recording, replay buffer, and scene switching.",
       "release_notes": "Initial release with inline Home Screen status embed.",
-      "tags": ["obs", "streaming", "recording"],
+      "tags": [
+        "obs",
+        "streaming",
+        "recording"
+      ],
       "min_wristrig_version": "0.1.0",
       "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-obs.zip",
       "sha256": ""
@@ -56,9 +74,41 @@
       "author": "citrand",
       "description": "Shows the photos you took in VRChat, in VR: a gallery by day, opened and closed from the wrist.",
       "release_notes": "First release as an app of WristRig.",
-      "tags": ["photo", "gallery", "vrchat"],
+      "tags": [
+        "photo",
+        "gallery",
+        "vrchat"
+      ],
       "min_wristrig_version": "0.1.0",
       "zip_url": "https://github.com/citrand/TrueFrame/releases/latest/download/wristrig-trueframe.zip",
+      "sha256": ""
+    },
+    {
+      "id": "notify",
+      "name": "PC Notifications",
+      "version": "1.0.0",
+      "author": "citrand",
+      "description": "Shows the notifications of your Windows apps (chat, mail, ...) as WristRig pop-ups. Runs in the background and has no screen of its own.",
+      "release_notes": "First release.",
+      "tags": [
+        "notify"
+      ],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-notify.zip",
+      "sha256": ""
+    },
+    {
+      "id": "alarm",
+      "name": "Alarm",
+      "version": "1.0.0",
+      "author": "citrand",
+      "description": "Alarms (once, daily or on weekdays) and a countdown timer. Rings with a WristRig notification and a Windows alarm sound.",
+      "release_notes": "First release.",
+      "tags": [
+        "alarm"
+      ],
+      "min_wristrig_version": "0.1.0",
+      "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-alarm.zip",
       "sha256": ""
     }
   ],

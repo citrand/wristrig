@@ -1,0 +1,188 @@
+{
+  "schema_version": 3,
+  "id": "safe-mode",
+  "name": "Safe Mode",
+  "version": "1.0.0",
+  "author": "WristRig",
+  "description": "Built into WristRig. Shown when the settings file or the chosen theme cannot be loaded. Plain, opaque and without pictures, so it works whatever is on disk.",
+  "anchor": "top",
+  "animation": {
+    "transition_ms": 0,
+    "hover_ms": 80
+  },
+  "canvas": {
+    "width": 760,
+    "height": 560,
+    "transparent": true
+  },
+  "style": {
+    "corner_radius": 18.0,
+    "button_radius": 12.0,
+    "bg_color": "#14181f",
+    "surface_color": "#222a36",
+    "border_color": "#8a96a8",
+    "button_bg": "#2c3644",
+    "button_hover_bg": "#42526a",
+    "text_color": "#ffffff",
+    "muted_color": "#c3ccd9",
+    "success_color": "#30d158",
+    "danger_color": "#ff453a"
+  },
+  "floating_frame": {
+    "card": "bg",
+    "border": "border",
+    "radius": 18.0,
+    "padding": 18.0
+  },
+  "default_state": "compact",
+  "default_color": "amber",
+  "colors": {
+    "amber": {
+      "label": "Amber",
+      "accent": "#d97f00"
+    }
+  },
+  "root": {
+    "type": "col",
+    "padding": 12,
+    "gap": 10,
+    "children": [
+      {
+        "type": "col",
+        "padding": 12,
+        "gap": 4,
+        "card": "surface",
+        "border": "accent",
+        "radius": 14,
+        "solid": true,
+        "children": [
+          {
+            "type": "text",
+            "text": "{safe_mode.title}",
+            "size": 17,
+            "color": "accent"
+          },
+          {
+            "type": "text",
+            "text": "{safe_mode.reason}",
+            "size": 13,
+            "color": "text"
+          },
+          {
+            "type": "text",
+            "text": "{safe_mode.hint}",
+            "size": 13,
+            "color": "muted"
+          }
+        ]
+      },
+      {
+        "type": "row",
+        "gap": 10,
+        "children": [
+          {
+            "type": "button",
+            "flex": 1,
+            "h": 48,
+            "active_state": "compact",
+            "label": "Home",
+            "text_align": "center",
+            "on_click": "set_state:compact"
+          },
+          {
+            "type": "button",
+            "flex": 1,
+            "h": 48,
+            "active_state": "expanded",
+            "label": "Apps",
+            "text_align": "center",
+            "on_click": "set_state:expanded"
+          },
+          {
+            "type": "button",
+            "flex": 1,
+            "h": 48,
+            "active_state": "settings",
+            "label": "Settings",
+            "text_align": "center",
+            "on_click": "set_state:settings"
+          }
+        ]
+      },
+      {
+        "type": "state_switch"
+      }
+    ]
+  },
+  "states": {
+    "compact": {
+      "type": "col",
+      "padding": 18,
+      "gap": 6,
+      "card": "bg",
+      "border": "border",
+      "radius": 18,
+      "solid": true,
+      "children": [
+        {
+          "type": "row",
+          "gap": 8,
+          "align": "end",
+          "children": [
+            {
+              "type": "text",
+              "text": "{time.hhmm}",
+              "size": 64,
+              "color": "text"
+            },
+            {
+              "type": "text",
+              "text": "{time.seconds}",
+              "size": 22,
+              "color": "muted"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "{time.date_user}",
+          "size": 15,
+          "color": "muted"
+        },
+        {
+          "type": "text",
+          "text": "HMD {vr.hmd_battery}   L {vr.left_battery}   R {vr.right_battery}",
+          "size": 14,
+          "color": "muted"
+        }
+      ]
+    },
+    "expanded": {
+      "type": "col",
+      "gap": 10,
+      "children": [
+        {
+          "type": "widget_grid",
+          "h": 330,
+          "columns": 3,
+          "rows": 3,
+          "title": "Apps",
+          "empty_text": "No enabled apps."
+        }
+      ]
+    },
+    "settings": {
+      "type": "col",
+      "children": [
+        {
+          "type": "settings_panel",
+          "h": 340,
+          "tab_position": "top",
+          "layout": "list"
+        }
+      ]
+    }
+  },
+  "modals": {},
+  "windows": {}
+}

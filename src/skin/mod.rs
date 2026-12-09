@@ -1,6 +1,7 @@
 //! Declarative Flexbox JSON skin schema (v3), anchor/animation config, and manifest loader.
 
 pub mod d2d;
+mod fonts;
 pub mod renderer;
 pub mod surface;
 pub mod transition;
@@ -139,6 +140,8 @@ fn default_swipe_distance_px() -> f32 {
 /// Default visual style applied to auto-generated floating windows for Widget plugins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FloatingFrameStyle {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub palette: HashMap<String, String>,
     #[serde(default = "default_frame_card")]
     pub card: String,
     #[serde(default)]
@@ -176,6 +179,7 @@ pub struct FloatingFrameStyle {
 impl Default for FloatingFrameStyle {
     fn default() -> Self {
         Self {
+            palette: HashMap::new(),
             card: default_frame_card(),
             border: None,
             radius: Some(14.0),
@@ -245,6 +249,8 @@ pub struct StateWindowSize {
 /// Independent 3D floating window declared in `skin.json` under `windows.<id>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FloatingWindowDef {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub palette: HashMap<String, String>,
     #[serde(default = "default_float_width_meters")]
     pub width_meters: f32,
     #[serde(default = "default_float_distance_meters")]
@@ -332,6 +338,8 @@ pub struct SkinManifest {
     /// to a theme-relative PNG path (e.g. `"icons/keyboard.png"`) or custom text glyph.
     #[serde(default)]
     pub icons: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub fonts: HashMap<String, FontSpec>,
     /// Optional theme-level icon tint color (`"accent"`, `"text"`, `"muted"`, or `#RRGGBB`).
     #[serde(default)]
     pub icon_color: Option<String>,
@@ -422,14 +430,19 @@ impl Default for SkinStyleConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkinThemePreset {
     pub label: String,
+    #[serde(default)]
     pub accent: String,
     #[serde(default)]
     pub accent_secondary: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub palette: HashMap<String, String>,
 }
 
 /// Shared Flexbox sizing hints available on any `SkinNode`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BoxProps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
     #[serde(default)]
     pub w: Option<f32>,
     #[serde(default)]
@@ -535,9 +548,38 @@ pub enum SkinNode {
         #[serde(default)]
         font: Option<String>,
         #[serde(default)]
+        letter_spacing: f32,
+        /// Weight from 100 to 900 (400 regular, 700 bold). A face that lacks it is thickened
+        /// by the renderer; a variable font is better given its weight in `fonts`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<u16>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        italic: bool,
+        /// `"upper"` or `"lower"`: change the letters' case after `{keys}` are filled in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case: Option<String>,
+        #[serde(default)]
         color: Option<String>,
         #[serde(default)]
         align: Option<String>,
+        /// Colour of a line drawn around the letters (for text with nothing behind it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<String>,
+        /// Outline thickness in pixels (default 1.5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline_width: Option<f32>,
+        /// Colour of a soft light spreading out from the letters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glow: Option<String>,
+        /// How far the glow reaches, in pixels (default: a third of the text size).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glow_radius: Option<f32>,
+        /// Colour of a copy drawn behind the letters, shifted by `shadow_offset`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow: Option<String>,
+        /// `[x, y]` shift of the shadow in pixels (default `[0, size / 14]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_offset: Option<[f32; 2]>,
     },
     Bar {
         #[serde(flatten)]
@@ -565,6 +607,14 @@ pub enum SkinNode {
         active_state: Option<String>,
         #[serde(default)]
         font_size: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<String>,
+        /// Label colour (default `text`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_color: Option<String>,
+        /// `"center"` centres the label on any shape; `"left"` keeps it at the left edge.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_align: Option<String>,
         on_click: String,
     },
     List {
@@ -624,6 +674,10 @@ pub enum SkinNode {
     },
     /// Android-style Home Screen embedded Widget card (renders a widget's declared `embed` / `embeds.<variant>` tree inline).
     WidgetEmbed {
+        #[serde(default = "default_true")]
+        card: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        solid: Option<bool>,
         #[serde(flatten)]
         box_props: BoxProps,
         /// Explicit app/widget ID to embed (or omit to auto-pick the first enabled app with an embed).
@@ -680,6 +734,13 @@ pub enum SkinNode {
         /// For a folder `src`: seconds between pictures (default 60). `0` keeps the first pick.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interval_secs: Option<f32>,
+        /// Paint the picture's shape in this colour, keeping only its transparency: a white or
+        /// black pattern then follows the theme colour.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tint: Option<String>,
+        /// Round the picture's corners by this many pixels (half the box makes a circle).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f32>,
         #[serde(default = "default_image_opacity")]
         opacity: f32,
         /// The picture is part of the panel background: the user's background opacity setting
@@ -769,6 +830,45 @@ pub enum SkinNode {
         #[serde(default)]
         color: Option<String>,
     },
+    /// A straight line across its box: `dir` is `"h"` (default, through the middle), `"v"`,
+    /// `"down"` (top-left to bottom-right) or `"up"` (bottom-left to top-right).
+    Line {
+        #[serde(flatten)]
+        box_props: BoxProps,
+        #[serde(default)]
+        dir: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default = "default_line_thickness")]
+        thickness: f32,
+        /// Colour of a soft light around the line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glow: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glow_radius: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cap: Option<String>,
+    },
+    /// Part of a circle fitted in its box. `start` is in degrees clockwise from the top,
+    /// `sweep` how many degrees it covers (default 360, a full circle).
+    Arc {
+        #[serde(flatten)]
+        box_props: BoxProps,
+        #[serde(default)]
+        start: f32,
+        #[serde(default = "default_arc_sweep")]
+        sweep: f32,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default = "default_line_thickness")]
+        thickness: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glow: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glow_radius: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cap: Option<String>,
+    },
     /// Modern toggle switch (track + thumb) bound to a boolean `value_key`.
     Switch {
         #[serde(flatten)]
@@ -824,6 +924,7 @@ fn default_slider_max() -> f32 {
 /// Parse `#RRGGBB` or `#RRGGBBAA` hex colors into `[r, g, b, a]`.
 pub fn parse_hex_rgba(hex: &str, fallback: [u8; 4]) -> [u8; 4] {
     let s = hex.trim().trim_start_matches('#');
+    if !s.is_ascii() { return fallback; }
     match s.len() {
         6 => {
             let r = u8::from_str_radix(&s[0..2], 16).ok();
@@ -891,6 +992,10 @@ impl SkinManager {
     }
 
     pub fn load_manifest(&self, skin_name: &str) -> Result<SkinManifest> {
+        // The built-in theme never comes from disk, even if a folder of that name exists.
+        if skin_name == crate::safe_mode::THEME_ID {
+            return Ok(crate::safe_mode::theme());
+        }
         let resolved = self.resolve_skin_path(skin_name);
         if matches!(
             resolved.extension().and_then(|e| e.to_str()),
@@ -1045,6 +1150,53 @@ fn default_favorites_max() -> usize {
 
 fn default_favorites_gap() -> f32 {
     10.0
+}
+
+/// A font a theme ships: just its file, or the file with adjustments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FontSpec {
+    File(String),
+    Detailed {
+        file: String,
+        /// For a variable font: the weight to use, 1 to 1000 (its `wght` axis).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<u16>,
+        /// Move the text down (positive) or up, as a fraction of its size, for faces that sit
+        /// higher or lower in their line than the built-in ones.
+        #[serde(default)]
+        shift_y: f32,
+    },
+}
+
+impl FontSpec {
+    pub fn file(&self) -> &str {
+        match self {
+            Self::File(file) | Self::Detailed { file, .. } => file,
+        }
+    }
+
+    pub fn weight(&self) -> Option<u16> {
+        match self {
+            Self::File(_) => None,
+            Self::Detailed { weight, .. } => weight.map(|w| w.clamp(1, 1000)),
+        }
+    }
+
+    pub fn shift_y(&self) -> f32 {
+        match self {
+            Self::File(_) => 0.0,
+            Self::Detailed { shift_y, .. } => shift_y.clamp(-1.0, 1.0),
+        }
+    }
+}
+
+fn default_line_thickness() -> f32 {
+    2.0
+}
+
+fn default_arc_sweep() -> f32 {
+    360.0
 }
 
 fn default_icon_size() -> f32 {

@@ -1,6 +1,8 @@
 param(
     [string]$Version = "0.1.0",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    # Checkout of the themes repository; defaults to the folder next to this one.
+    [string]$ThemesRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,12 +45,28 @@ foreach ($dll in $openvrCandidates) {
 }
 
 # Assets & Docs
-foreach ($item in @("input", "locales", "themes", "docs", "README.md", "README.ja.md", "LICENSE", "wristrig.example.json", "registry.json")) {
+foreach ($item in @("input", "locales", "docs", "README.md", "README.ja.md", "LICENSE", "wristrig.example.json", "registry.json")) {
     $src = Join-Path $CoreRoot $item
     if (Test-Path $src) {
         Copy-Item -Recurse -Force $src $StageDir
     }
 }
+
+# Bundled themes: every folder of the themes repository that holds a theme.json, with its
+# fonts and their licence files.
+if ($ThemesRoot -eq "") { $ThemesRoot = Join-Path (Split-Path -Parent $CoreRoot) "wristrig-themes" }
+$ThemesRoot = (Resolve-Path $ThemesRoot).Path
+$ThemesOut = Join-Path $StageDir "themes"
+New-Item -ItemType Directory -Force -Path $ThemesOut | Out-Null
+$bundled = 0
+foreach ($dir in Get-ChildItem -Directory $ThemesRoot) {
+    if (Test-Path (Join-Path $dir.FullName "theme.json")) {
+        Copy-Item -Recurse -Force $dir.FullName (Join-Path $ThemesOut $dir.Name)
+        $bundled++
+    }
+}
+if (-not (Test-Path (Join-Path $ThemesOut "riot\theme.json"))) { throw "The default theme (riot) is missing from $ThemesRoot" }
+Write-Host "Bundled $bundled themes from $ThemesRoot"
 
 # Official Apps (excluding user-generated pwa-* folders)
 $AppsOut = Join-Path $StageDir "apps"

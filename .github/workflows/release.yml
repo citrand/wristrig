@@ -21,6 +21,14 @@ jobs:
       - name: Checkout WristRig Core
         uses: actions/checkout@v4
 
+      # The themes shipped in the zip come from the themes repository, at a fixed release.
+      - name: Checkout Bundled Themes
+        uses: actions/checkout@v4
+        with:
+          repository: citrand/wristrig-themes
+          ref: v1.0.0
+          path: bundled-themes
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -35,7 +43,7 @@ jobs:
         run: |
           $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
           $ver = $tag.TrimStart("v")
-          .\scripts\package-release.ps1 -Version $ver -SkipBuild
+          .\scripts\package-release.ps1 -Version $ver -SkipBuild -ThemesRoot bundled-themes
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

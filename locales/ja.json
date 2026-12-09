@@ -15,6 +15,8 @@
   "settings.restart_app": "WristRigを再起動",
   "settings.quit_app": "WristRigを終了",
   "val.auto": "自動 (OS)",
+  "val.opacity_format": "{value}%",
+  "val.duration_format": "{value}秒",
   "val.left": "左手",
   "val.right": "右手",
   "val.head": "頭",
@@ -44,5 +46,11 @@
   "ui.connected": "接続中",
   "ui.offline": "停止中",
   "ui.no_settings": "このアプリに設定項目はありません。",
-  "ui.app_off": "設定を変えるにはアプリをオンにしてください。"
+  "ui.app_off": "設定を変えるにはアプリをオンにしてください。",
+  "safe.title": "セーフモード",
+  "safe.reason_settings_kept": "設定ファイルを読めませんでした。{file} として残してあります。",
+  "safe.reason_settings": "設定ファイルを読めませんでした。",
+  "safe.reason_theme": "テーマ「{theme}」が見つからないか、壊れています。",
+  "safe.reason_active": "テーマが選ばれていません。",
+  "safe.hint": "設定 > 表示 でテーマを選ぶと、セーフモードを終了します。"
 }

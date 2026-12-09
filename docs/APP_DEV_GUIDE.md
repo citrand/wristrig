@@ -120,6 +120,15 @@ WristRig apps are independent processes or declarative external services install
 }
 ```
 
+Declare a numeric app setting with `"kind": "number"` and a numeric `default`.
+Use `min`, `max`, and `step` to define its range and increments (the default step is 1).
+For an omitted bound, the slider extends ten steps past the default or the opposite bound,
+whichever is farther in that direction, and includes any saved value on that side.
+The slider snaps from its lower bound and can also select the upper endpoint.
+Users can click or drag the track alongside the minus and plus buttons. The row previews
+the value during the drag, then saves it and sends a numeric `setting_changed` event
+on release. Rows with limited space keep the value and both buttons.
+
 ---
 
 ## 2. How Themes Place Your Embedded Widgets
@@ -184,6 +193,18 @@ When the floating window is shown/hidden/closed in VR, WristRig sends `ui_event`
 - **Zero-Process Hosted Apps (`host_widget` + `host_payload`)**: An app manifest with no `command` can specify `"host_widget": "desktop"` and `"host_payload": { ... }` inside `floating`, delegating lifecycle & video capture to a host app. Send `{"type": "rescan_apps"}` over WebSocket after generating a new `apps/<id>/app.json` to make it appear immediately without restarting WristRig.
 
 ---
+
+### Text Fields (typed with the Keyboard app)
+
+There is no text box node. A field is a button that asks the Keyboard app to type for it:
+
+```json
+{ "type": "button", "flex": 1, "h": 42, "text_align": "left", "label": "{myapp.name_preview}",
+  "on_click": "text_input:myapp:name:myapp.name" }
+```
+
+`text_input:<app id>:<field>[:<state key holding the current text>]` opens the keyboard (if it is not open) and puts it in field mode, starting from the current text. While the user types, your app receives
+`{"type":"ui_event","event":"text_input","target":"<field>","value":{"text":"...","done":false}}` with the whole text each time, and once more with `"done": true` when Enter is pressed. Show the text through your own state key. Japanese input works as in the keyboard's VRChat mode. The Keyboard app must be enabled, and a WristRig core older than 0.1.14 ignores the command, so keep another way in (paste, presets) where it matters.
 
 ## 4. IPC Protocols
 

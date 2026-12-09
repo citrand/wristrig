@@ -1,8 +1,9 @@
 {
+  "settings_version": 1,
   "theme": {
-    "active": "vision-glass",
-    "color": "blue",
-    "default_state": "compact",
+    "active": "riot",
+    "color": "acid",
+    "default_state": "face",
     "hot_reload": true
   },
   "wrist": {

@@ -139,6 +139,8 @@ pub fn spawn_vr_runtime(
             let mut active_toasts: Vec<ActiveHudToast> = Vec::new();
             let mut pending_toasts: VecDeque<NotificationEvent> = VecDeque::new();
             let mut hud_toasts_dirty = false;
+            // Frames left on which the pop-up picture is handed to SteamVR again (see below).
+            let mut hud_toast_resubmit = 0u8;
             let session_start = Instant::now();
             let mut last_tick = Instant::now();
             let mut last_telemetry_push = Instant::now() - Duration::from_secs(10);
@@ -195,9 +197,16 @@ pub fn spawn_vr_runtime(
                                 skin_name = next_skin;
                                 skin_manifest_path = skin_manager.resolve_manifest_path(&skin_name);
                                 last_skin_mtime = file_mtime(&skin_manifest_path);
-                                renderer.reload_manifest(new_manifest);
-                                renderer.set_theme_dir(skin_manager.resolve_skin_path(&skin_name));
+                                renderer.reload_manifest(new_manifest, skin_manager.resolve_skin_path(&skin_name));
                                 backend.set_skin_metrics(nw, nh, n_anchor);
+                                // Apps must hear that their windows are gone, or they keep
+                                // capturing for windows that no longer exist.
+                                for win_id in floating_renderers.keys() {
+                                    if let Some(ev) = slot_closed_event(win_id, floating_host_meta.remove(win_id)) {
+                                        let _ = ui_cmd_tx.send(ev);
+                                    }
+                                }
+                                floating_host_meta.clear();
                                 floating_renderers.clear();
                                 floating_video_sources.clear();
                                 floating_hidden.clear();
@@ -229,12 +238,17 @@ pub fn spawn_vr_runtime(
                                             skin_manifest_path =
                                                 skin_manager.resolve_manifest_path(&skin_name);
                                             last_skin_mtime = file_mtime(&skin_manifest_path);
-                                            renderer.reload_manifest(new_manifest);
-                                            renderer.set_theme_dir(
-                                                skin_manager.resolve_skin_path(&skin_name),
-                                            );
+                                            renderer.reload_manifest(new_manifest, skin_manager.resolve_skin_path(&skin_name));
                                             backend.set_skin_metrics(nw, nh, n_anchor);
+                                            for win_id in floating_renderers.keys() {
+                                                if let Some(ev) = slot_closed_event(win_id, floating_host_meta.remove(win_id)) {
+                                                    let _ = ui_cmd_tx.send(ev);
+                                                }
+                                            }
+                                            floating_host_meta.clear();
                                             floating_renderers.clear();
+                                            floating_video_sources.clear();
+                                            floating_hidden.clear();
                                             backend.close_all_floating_windows();
                                             info!(theme = %skin_name, "hot-reloaded active theme from wristrig.json");
                                         }
@@ -261,7 +275,7 @@ pub fn spawn_vr_runtime(
                                         new_manifest.canvas.height,
                                         new_manifest.anchor,
                                     );
-                                    renderer.reload_manifest(new_manifest);
+                                    renderer.reload_manifest(new_manifest, skin_manager.resolve_skin_path(&skin_name));
                                     backend.set_skin_metrics(nw, nh, n_anchor);
                                 }
                                 Err(err) => warn!(error = %err, "failed to hot-reload skin.json"),
@@ -368,6 +382,26 @@ pub fn spawn_vr_runtime(
 
                 if !pending_cmds.is_empty() {
                     had_urgent_ui_event = true;
+                }
+                // A text field was pressed: give the keyboard the field's current text and
+                // bring its window up if it is not open.
+                let mut open_keyboard = false;
+                for cmd in pending_cmds.iter_mut() {
+                    if let SkinUiCommand::WidgetEvent { widget_id, event, value: Some(value), .. } = cmd {
+                        if widget_id == crate::skin::renderer::TEXT_INPUT_APP && event == "text_target" {
+                            let key = value.get("value_key").and_then(|k| k.as_str()).unwrap_or("").to_string();
+                            let text = store
+                                .get_value(&key)
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .unwrap_or_default();
+                            value["text"] = serde_json::Value::String(text);
+                            let win_key = format!("widget_{}", crate::skin::renderer::TEXT_INPUT_APP);
+                            open_keyboard |= !floating_renderers.contains_key(&win_key);
+                        }
+                    }
+                }
+                if open_keyboard {
+                    pending_cmds.insert(0, SkinUiCommand::ToggleWidgetFloat(crate::skin::renderer::TEXT_INPUT_APP.to_string()));
                 }
                 for cmd in pending_cmds {
                     match cmd {
@@ -622,6 +656,9 @@ pub fn spawn_vr_runtime(
                             }
                         }
                         SkinUiCommand::ThemeChanged(ref theme) => {
+                            // The button may sit in a floating window: the main panel and
+                            // every other window follow, whichever panel it was pressed on.
+                            renderer.set_theme(theme);
                             for fr in floating_renderers.values_mut() {
                                 fr.set_theme(theme);
                             }
@@ -640,6 +677,12 @@ pub fn spawn_vr_runtime(
                     let mut time_map = Map::new();
                     time_map.insert("hhmm".into(), Value::String(local_now.format("%H:%M").to_string()));
                     time_map.insert("seconds".into(), Value::String(local_now.format(":%S").to_string()));
+                    // Separate parts, for stacked or split clock layouts.
+                    time_map.insert("hh".into(), Value::String(local_now.format("%H").to_string()));
+                    time_map.insert("mm".into(), Value::String(local_now.format("%M").to_string()));
+                    time_map.insert("ss".into(), Value::String(local_now.format("%S").to_string()));
+                    time_map.insert("h12".into(), Value::String(local_now.format("%-I").to_string()));
+                    time_map.insert("ampm".into(), Value::String(local_now.format("%p").to_string()));
                     // `time.date`: the user's format, unless the theme fixes one and is allowed to.
                     let user_format = store
                         .get_value("settings.date_format")
@@ -899,7 +942,18 @@ pub fn spawn_vr_runtime(
                     hud_toasts_dirty = true;
                 }
 
-                if hud_toasts_dirty {
+                // The pop-up is drawn only when it changes. SteamVR copies the texture when it is
+                // handed over, which can be before the GPU has finished drawing into it, and then
+                // keeps showing the previous pop-up's picture. Hand the finished picture over
+                // again on the next few frames so the new one always arrives.
+                let resubmit = !hud_toasts_dirty && hud_toast_resubmit > 0;
+                if resubmit {
+                    hud_toast_resubmit -= 1;
+                }
+                if hud_toasts_dirty || resubmit {
+                    if hud_toasts_dirty {
+                        hud_toast_resubmit = 3;
+                    }
                     hud_toasts_dirty = false;
                     if !active_toasts.is_empty() {
                         let cmds = build_hud_toast_commands(&active_toasts, &notif_cfg.position);
@@ -967,6 +1021,53 @@ pub fn spawn_vr_runtime(
     VrRuntimeHandle {
         stop_flag,
         join_handle: Some(join_handle),
+    }
+}
+
+/// The event that tells an app one of its windows was closed: to the host app of a
+/// zero-process window (a PWA), or to the app a `widget_<id>[_<n>]` window belongs to.
+/// Theme windows such as the settings have no app to tell.
+fn slot_closed_event(
+    win_id: &str,
+    host_meta: Option<(String, String, Option<serde_json::Value>)>,
+) -> Option<SkinUiCommand> {
+    let (widget_id, target, value) = match host_meta {
+        Some(meta) => meta,
+        None => {
+            let rest = win_id.strip_prefix("widget_")?;
+            match rest.rsplit_once('_') {
+                Some((wid, inst)) if inst.chars().all(|c| c.is_ascii_digit()) => {
+                    (wid.to_string(), format!("slot_{inst}"), None)
+                }
+                _ => (rest.to_string(), "main".to_string(), None),
+            }
+        }
+    };
+    Some(SkinUiCommand::WidgetEvent { widget_id, event: "slot_closed".to_string(), target, value })
+}
+
+#[cfg(test)]
+mod slot_closed_tests {
+    use super::*;
+
+    fn parts(cmd: Option<SkinUiCommand>) -> Option<(String, String)> {
+        match cmd? {
+            SkinUiCommand::WidgetEvent { widget_id, event, target, .. } => {
+                assert_eq!(event, "slot_closed");
+                Some((widget_id, target))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn every_app_window_names_its_app_and_slot() {
+        assert_eq!(parts(slot_closed_event("widget_desktop_2", None)), Some(("desktop".into(), "slot_2".into())));
+        assert_eq!(parts(slot_closed_event("widget_keyboard", None)), Some(("keyboard".into(), "main".into())));
+        assert_eq!(parts(slot_closed_event("widget_my_app", None)), Some(("my_app".into(), "main".into())));
+        let host = Some(("desktop".to_string(), "pwa-x".to_string(), None));
+        assert_eq!(parts(slot_closed_event("widget_pwa-x", host)), Some(("desktop".into(), "pwa-x".into())));
+        assert_eq!(parts(slot_closed_event("settings", None)), None);
     }
 }
 
@@ -1118,6 +1219,7 @@ fn build_hud_toast_commands(toasts: &[ActiveHudToast], position: &str) -> Vec<Ui
         });
         // Title
         cmds.push(UiDrawCmd::Text {
+            layout: None,
             text: truncate_hud_str(&t.title, 28),
             x: x + 54.0,
             y: y + 13.0,
@@ -1129,6 +1231,7 @@ fn build_hud_toast_commands(toasts: &[ActiveHudToast], position: &str) -> Vec<Ui
         let src = truncate_hud_str(&t.source, 14);
         let src_w = (src.chars().count() as f32) * 7.5;
         cmds.push(UiDrawCmd::Text {
+            layout: None,
             text: src,
             x: (x + card_w - 16.0 - src_w).max(x + 320.0),
             y: y + 15.0,
@@ -1138,6 +1241,7 @@ fn build_hud_toast_commands(toasts: &[ActiveHudToast], position: &str) -> Vec<Ui
         });
         // Body
         cmds.push(UiDrawCmd::Text {
+            layout: None,
             text: truncate_hud_str(&t.content, 44),
             x: x + 54.0,
             y: y + 39.0,

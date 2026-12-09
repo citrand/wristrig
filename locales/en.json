@@ -15,6 +15,8 @@
   "settings.restart_app": "Restart WristRig",
   "settings.quit_app": "Quit WristRig",
   "val.auto": "AUTO",
+  "val.opacity_format": "{value}%",
+  "val.duration_format": "{value}s",
   "val.left": "LEFT",
   "val.right": "RIGHT",
   "val.head": "HEAD",
@@ -44,5 +46,11 @@
   "ui.connected": "Connected",
   "ui.offline": "Offline",
   "ui.no_settings": "This app has no settings.",
-  "ui.app_off": "Turn the app on to change its settings."
+  "ui.app_off": "Turn the app on to change its settings.",
+  "safe.title": "SAFE MODE",
+  "safe.reason_settings_kept": "The settings file could not be read. It was kept as {file}.",
+  "safe.reason_settings": "The settings file could not be read.",
+  "safe.reason_theme": "The theme \"{theme}\" is missing or broken.",
+  "safe.reason_active": "No theme is chosen.",
+  "safe.hint": "Choose a theme in Settings > Display to leave safe mode."
 }

@@ -174,6 +174,87 @@ pub struct WidgetSettingDecl {
     pub step: Option<f64>,
 }
 
+impl WidgetSettingDecl {
+    fn slider_range(&self, current: f64) -> Option<NumericSettingRange> {
+        let step = self.step.unwrap_or(1.0);
+        let default = self.default.as_f64().unwrap_or(0.0);
+        // Missing bounds remain optional for the buttons. Give the track a finite
+        // window that also includes an existing value beyond its default window.
+        let min = self.min.unwrap_or_else(|| {
+            (self.max.unwrap_or(default).min(default) - 10.0 * step).min(current)
+        });
+        let max = self.max.unwrap_or_else(|| {
+            (self.min.unwrap_or(default).max(default) + 10.0 * step).max(current)
+        });
+        let range = NumericSettingRange { min, max, step };
+        range.is_valid().then_some(range)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct NumericSettingRange {
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+}
+
+impl NumericSettingRange {
+    pub fn is_valid(self) -> bool {
+        let span = self.max - self.min;
+        self.min < self.max
+            && self.step.is_finite()
+            && self.step > 0.0
+            && (span / self.step).is_finite()
+    }
+
+    pub fn snap(self, value: f64) -> Option<f64> {
+        if !value.is_finite() || !self.is_valid() {
+            return None;
+        }
+        let value = value.clamp(self.min, self.max);
+        let steps = ((value - self.min) / self.step).round();
+        let snapped = steps.mul_add(self.step, self.min).clamp(self.min, self.max);
+        // The maximum is reachable even when the last interval is shorter than a step.
+        if self.max - value <= (snapped - value).abs() {
+            return Some(self.max);
+        }
+        // Keep decimal steps readable in the value label and in setting_changed.
+        let decimal_places = |n: f64| n.to_string().split_once('.').map_or(0, |(_, s)| s.len());
+        let places = decimal_places(self.min).max(decimal_places(self.step));
+        let rounded = format!("{snapped:.places$}").parse::<f64>().ok()?;
+        Some(if rounded == 0.0 { 0.0 } else { rounded.clamp(self.min, self.max) })
+    }
+}
+
+pub const OPACITY_PERCENT_RANGE: NumericSettingRange =
+    NumericSettingRange { min: 0.0, max: 100.0, step: 10.0 };
+pub const NOTIFICATION_DURATION_RANGE: NumericSettingRange =
+    NumericSettingRange { min: 2.0, max: 12.0, step: 1.0 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingSlider {
+    #[serde(flatten)]
+    pub range: NumericSettingRange,
+    pub current: f64,
+    pub on_change: String,
+    /// Sent with each new value while the slider is dragged, for settings that are cheap to
+    /// show at once. It must not write anything to disk; `on_change` follows on release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_cmd: Option<String>,
+    #[serde(default)]
+    pub value_format: Option<String>,
+}
+
+impl SettingSlider {
+    pub fn format_value(&self, value: f64) -> String {
+        let value = value.to_string();
+        match &self.value_format {
+            Some(format) => format.replace("{value}", &value),
+            None => value,
+        }
+    }
+}
+
 /// Fixed strings of the settings panel, translated, published to `_registry.settings_ui`.
 pub fn settings_ui_labels(i18n: &crate::i18n::I18n) -> serde_json::Value {
     const LABELS: [(&str, &str); 17] = [
@@ -216,7 +297,7 @@ pub struct UnifiedSettingItem {
     pub section: String,
     pub label: String,
     pub value: String,
-    /// `"step"` (uses `dec_cmd`/`inc_cmd`), `"select"` (dropdown using `options` + `select_cmd_prefix`), `"cycle"`/`"toggle"` (uses `action_cmd`), or `"confirm"` (runs `action_cmd` after a second tap).
+    /// `"step"` (uses `dec_cmd`/`inc_cmd` and optional `slider`), `"select"` (dropdown using `options` + `select_cmd_prefix`), `"cycle"`/`"toggle"` (uses `action_cmd`), or `"confirm"` (runs `action_cmd` after a second tap).
     pub control: String,
     #[serde(default)]
     pub action_cmd: Option<String>,
@@ -224,6 +305,8 @@ pub struct UnifiedSettingItem {
     pub dec_cmd: Option<String>,
     #[serde(default)]
     pub inc_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slider: Option<SettingSlider>,
     #[serde(default)]
     pub options: Vec<String>,
     #[serde(default)]
@@ -285,6 +368,20 @@ pub struct WidgetManifest {
     /// Optional named Home Screen widget variants (`"gallery"`, `"slideshow"`, etc.) selectable via `variant`.
     #[serde(default)]
     pub embeds: HashMap<String, SkinNode>,
+}
+
+impl WidgetManifest {
+    /// The app's name in `language` (its `i18n.<language>.name`), else its plain name, else its id.
+    pub fn display_name(&self, language: &str) -> String {
+        let lang = language.to_ascii_lowercase();
+        let base = lang.split(['-', '_']).next().unwrap_or("");
+        [lang.as_str(), base]
+            .iter()
+            .find_map(|key| self.i18n.get(*key).and_then(|strings| strings.get("name")))
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| if self.name.is_empty() { self.id.clone() } else { self.name.clone() })
+    }
 }
 
 /// Summary of a discovered widget exposed to skins' `widget_toggle_list` settings UI.
@@ -516,17 +613,13 @@ impl ManagedWidgetSupervisor {
     }
 
     /// Build `_registry.widgets` list for skin settings panels (`widget_toggle_list`).
-    pub fn registry_widgets(&self, cfg: &WidgetHostConfig) -> Vec<WidgetRegistryItem> {
+    pub fn registry_widgets(&self, cfg: &WidgetHostConfig, language: &str) -> Vec<WidgetRegistryItem> {
         let mut items: Vec<WidgetRegistryItem> = self
             .manifests
             .values()
             .map(|m| WidgetRegistryItem {
                 id: m.id.clone(),
-                name: if m.name.is_empty() {
-                    m.id.clone()
-                } else {
-                    m.name.clone()
-                },
+                name: m.display_name(language),
                 kind: if m.command.is_some() {
                     "MANAGED".to_string()
                 } else {
@@ -541,7 +634,7 @@ impl ManagedWidgetSupervisor {
     }
 
     /// Build `_registry.widget_actions` filtered to currently enabled widgets.
-    pub fn active_slot_items(&self, cfg: &WidgetHostConfig) -> Vec<WidgetActionSlotItem> {
+    pub fn active_slot_items(&self, cfg: &WidgetHostConfig, language: &str) -> Vec<WidgetActionSlotItem> {
         let mut out = Vec::new();
         let mut sorted_ids: Vec<&String> = self.manifests.keys().collect();
         sorted_ids.sort();
@@ -567,11 +660,7 @@ impl ManagedWidgetSupervisor {
                     let icon_path = resolve_widget_icon_path(&widget_dir, icon.as_deref());
                     out.push(WidgetActionSlotItem {
                         widget_id: manifest.id.clone(),
-                        widget_name: if manifest.name.is_empty() {
-                            manifest.id.clone()
-                        } else {
-                            manifest.name.clone()
-                        },
+                        widget_name: manifest.display_name(language),
                         action_name: act_name.clone(),
                         label: decl.label.clone(),
                         icon,
@@ -627,6 +716,20 @@ impl ManagedWidgetSupervisor {
         } else {
             app_cfg.language.to_uppercase()
         };
+        let opacity = SettingSlider {
+            range: OPACITY_PERCENT_RANGE,
+            current: f64::from(app_cfg.wrist.opacity.clamp(0.0, 1.0) * 100.0),
+            on_change: "sys:set_wrist_opacity_percent:{value}".into(),
+            preview_cmd: Some("sys:preview_wrist_opacity_percent:{value}".into()),
+            value_format: Some(i18n.t("val.opacity_format", "{value}%")),
+        };
+        let duration = SettingSlider {
+            range: NOTIFICATION_DURATION_RANGE,
+            current: f64::from(app_cfg.notifications.duration_sec.clamp(1.5, 15.0)),
+            on_change: "sys:set_notif_sec:{value}".into(),
+            preview_cmd: None,
+            value_format: Some(i18n.t("val.duration_format", "{value}s")),
+        };
         let mut items = vec![
             UnifiedSettingItem {
                 section: "DISPLAY".into(),
@@ -636,6 +739,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:cycle_language".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: available_languages.to_vec(),
                 select_cmd_prefix: Some("sys:select_language:".into()),
             },
@@ -647,6 +751,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:cycle_theme".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: available_themes.to_vec(),
                 select_cmd_prefix: Some("sys:select_theme:".into()),
             },
@@ -663,6 +768,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:toggle_hand".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: vec![
                     i18n.t("val.left", "LEFT"),
                     i18n.t("val.right", "RIGHT"),
@@ -683,6 +789,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: None,
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: std::iter::once(i18n.t("val.date_auto", "AUTO (LANGUAGE)"))
                     .chain(crate::datefmt::FORMATS.iter().map(|(_, sample)| sample.to_string()))
                     .collect(),
@@ -696,17 +803,19 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:toggle_theme_date".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
             UnifiedSettingItem {
                 section: "DISPLAY".into(),
                 label: i18n.t("settings.opacity", "Background Opacity"),
-                value: format!("{}%", (app_cfg.wrist.opacity.clamp(0.0, 1.0) * 100.0).round() as i32),
+                value: opacity.format_value(opacity.current.round()),
                 control: "step".into(),
                 action_cmd: None,
                 dec_cmd: Some("sys:wrist_nudge:opacity:-0.1".into()),
                 inc_cmd: Some("sys:wrist_nudge:opacity:0.1".into()),
+                slider: Some(opacity),
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -722,6 +831,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:toggle_hud_notif".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -737,17 +847,19 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:cycle_notif_pos".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: vec!["bottom".into(), "top".into()],
                 select_cmd_prefix: Some("sys:select_notif_pos:".into()),
             },
             UnifiedSettingItem {
                 section: "ALERTS".into(),
                 label: i18n.t("settings.alert_duration", "Alert Duration"),
-                value: format!("{:.0}s", app_cfg.notifications.duration_sec.clamp(1.5, 15.0)),
+                value: duration.format_value(duration.current.round_ties_even()),
                 control: "step".into(),
                 action_cmd: None,
                 dec_cmd: Some("sys:step_notif_sec:-1".into()),
                 inc_cmd: Some("sys:step_notif_sec:1".into()),
+                slider: Some(duration),
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -765,6 +877,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:toggle_xsoverlay_notif".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -780,6 +893,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:toggle_update_check".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -795,6 +909,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:toggle_steamvr_autolaunch".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -810,6 +925,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:toggle_debug_console".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -821,6 +937,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:restart_app".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -832,6 +949,7 @@ impl ManagedWidgetSupervisor {
                 action_cmd: Some("sys:quit_app".into()),
                 dec_cmd: None,
                 inc_cmd: None,
+                slider: None,
                 options: Vec::new(),
                 select_cmd_prefix: None,
             },
@@ -863,6 +981,14 @@ impl ManagedWidgetSupervisor {
                     _ => "--".into(),
                 };
                 if decl.kind == "number" {
+                    let current = current.as_f64().or_else(|| decl.default.as_f64()).unwrap_or(0.0);
+                    let slider = decl.slider_range(current).map(|range| SettingSlider {
+                        range,
+                        current,
+                        on_change: format!("sys:widget_setting_set:{id}:{}:{{value}}", decl.key),
+                        preview_cmd: None,
+                        value_format: None,
+                    });
                     items.push(UnifiedSettingItem {
                         section: section.clone(),
                         label: decl.label.clone(),
@@ -871,6 +997,7 @@ impl ManagedWidgetSupervisor {
                         action_cmd: None,
                         dec_cmd: Some(format!("sys:widget_setting_step:{id}:{}:-1", decl.key)),
                         inc_cmd: Some(format!("sys:widget_setting_step:{id}:{}:1", decl.key)),
+                        slider,
                         options: Vec::new(),
                         select_cmd_prefix: None,
                     });
@@ -883,6 +1010,7 @@ impl ManagedWidgetSupervisor {
                         action_cmd: Some(format!("sys:widget_setting_cycle:{id}:{}", decl.key)),
                         dec_cmd: None,
                         inc_cmd: None,
+                        slider: None,
                         options: decl.options.clone(),
                         select_cmd_prefix: Some(format!("sys:widget_setting_set:{id}:{}:", decl.key)),
                     });
@@ -895,6 +1023,7 @@ impl ManagedWidgetSupervisor {
                         action_cmd: Some(format!("sys:widget_setting_cycle:{id}:{}", decl.key)),
                         dec_cmd: None,
                         inc_cmd: None,
+                        slider: None,
                         options: Vec::new(),
                         select_cmd_prefix: None,
                     });
@@ -939,7 +1068,7 @@ impl ManagedWidgetSupervisor {
         Some(next)
     }
 
-    /// Set a `select` setting for a widget to an explicit value and persist it in `widget_cfg.settings`.
+    /// Set a widget setting to an explicit value and store it in `widget_cfg.settings`.
     pub fn apply_widget_setting_set(
         &self,
         widget_id: &str,
@@ -953,10 +1082,20 @@ impl ManagedWidgetSupervisor {
             .settings
             .iter()
             .find(|s| s.key == key)?;
-        if !decl.options.is_empty() && !decl.options.iter().any(|o| o == val_str) {
-            return None;
-        }
-        let next = serde_json::Value::String(val_str.to_string());
+        let next = if decl.kind == "number" {
+            let current = widget_cfg.settings.get(widget_id)
+                .and_then(|settings| settings.get(key))
+                .and_then(serde_json::Value::as_f64)
+                .or_else(|| decl.default.as_f64())
+                .unwrap_or(0.0);
+            let value = decl.slider_range(current)?.snap(val_str.parse().ok()?)?;
+            serde_json::json!(value)
+        } else {
+            if !decl.options.is_empty() && !decl.options.iter().any(|o| o == val_str) {
+                return None;
+            }
+            serde_json::Value::String(val_str.to_string())
+        };
         let entry = widget_cfg.settings.entry(widget_id.to_string()).or_default();
         entry.insert(key.to_string(), next.clone());
         Some(next)
@@ -1228,8 +1367,18 @@ pub fn build_widget_floating_window(
                 text: title,
                 size: frame.title_size,
                 font: Some("ui".into()),
+                letter_spacing: 0.0,
+                weight: None,
+                italic: false,
+                case: None,
                 color: Some("muted".into()),
                 align: None,
+                outline: None,
+                outline_width: None,
+                glow: None,
+                glow_radius: None,
+                shadow: None,
+                shadow_offset: None,
             },
             SkinNode::Spacer { flex: 1.0 },
             SkinNode::Button {
@@ -1249,6 +1398,9 @@ pub fn build_widget_floating_window(
                 active_state: None,
                 font_size: Some(12.0),
                 on_click: format!("window_curve:{win_key}"),
+                text_color: None,
+                font: None,
+                text_align: None,
             },
             SkinNode::Button {
                 box_props: BoxProps {
@@ -1267,6 +1419,9 @@ pub fn build_widget_floating_window(
                 active_state: None,
                 font_size: Some(12.0),
                 on_click: format!("window_lock:{win_key}"),
+                text_color: None,
+                font: None,
+                text_align: None,
             },
             SkinNode::Button {
                 box_props: BoxProps {
@@ -1285,6 +1440,9 @@ pub fn build_widget_floating_window(
                 active_state: None,
                 font_size: None,
                 on_click: format!("close_window:{win_key}"),
+                text_color: None,
+                font: None,
+                text_align: None,
             },
         ],
     });
@@ -1321,8 +1479,18 @@ pub fn build_widget_floating_window(
                                 text: format!("{key_name}: {{{full_key}}}"),
                                 size: 13.0,
                                 font: Some("mono".into()),
+                                letter_spacing: 0.0,
+                                weight: None,
+                                italic: false,
+                                case: None,
                                 color: Some("text".into()),
                                 align: None,
+                                outline: None,
+                                outline_width: None,
+                                glow: None,
+                                glow_radius: None,
+                                shadow: None,
+                                shadow_offset: None,
                             },
                             SkinNode::Bar {
                                 box_props: BoxProps {
@@ -1363,8 +1531,18 @@ pub fn build_widget_floating_window(
                         text: format!("{key_name}: {{{full_key}}}"),
                         size: 15.0,
                         font: Some("ui".into()),
+                        letter_spacing: 0.0,
+                        weight: None,
+                        italic: false,
+                        case: None,
                         color: Some("text".into()),
                         align: None,
+                        outline: None,
+                        outline_width: None,
+                        glow: None,
+                        glow_radius: None,
+                        shadow: None,
+                        shadow_offset: None,
                     });
                 }
             }
@@ -1399,6 +1577,9 @@ pub fn build_widget_floating_window(
                     active_state: None,
                     font_size: None,
                     on_click,
+                    text_color: None,
+                    font: None,
+                    text_align: None,
                 });
             }
             children.push(SkinNode::Row {
@@ -1441,6 +1622,7 @@ pub fn build_widget_floating_window(
     }
 
     let def = FloatingWindowDef {
+        palette: frame.palette.clone(),
         width_meters,
         distance_meters,
         curvature,
@@ -1585,4 +1767,85 @@ fn default_true() -> bool {
 
 fn default_setting_kind() -> String {
     "select".to_string()
+}
+
+#[cfg(test)]
+mod numeric_settings_tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    fn fixture() -> (ManagedWidgetSupervisor, AppConfig) {
+        let mut supervisor = ManagedWidgetSupervisor::new("apps", 0, 0);
+        let manifest = serde_json::from_str(r#"{
+            "id": "sample",
+            "settings": [
+                {"key": "amount", "label": "Amount", "kind": "number",
+                 "default": 0.15, "min": 0.05, "max": 0.52, "step": 0.1},
+                {"key": "offset", "label": "Offset", "kind": "number",
+                 "default": 2}
+            ]
+        }"#).unwrap();
+        supervisor.manifests.insert("sample".into(), manifest);
+        let mut cfg = AppConfig::default();
+        cfg.widgets.enabled.push("sample".into());
+        (supervisor, cfg)
+    }
+
+    #[test]
+    fn numeric_rows_publish_core_ranges_and_app_slider_commands() {
+        let (supervisor, cfg) = fixture();
+        let i18n = crate::i18n::I18n::load(std::path::Path::new("locales"), "en");
+        let rows = supervisor.unified_settings(&cfg, &i18n, &[], &[], false);
+        let range_for = |label| {
+            rows.iter().find(|row| row.label == label).unwrap().slider.as_ref().unwrap().range
+        };
+        let bounds = |range: NumericSettingRange| (range.min, range.max, range.step);
+        assert_eq!(bounds(range_for("Background Opacity")), (0.0, 100.0, 10.0));
+        assert_eq!(bounds(range_for("Alert Duration")), (2.0, 12.0, 1.0));
+        assert_eq!(bounds(range_for("Amount")), (0.05, 0.52, 0.1));
+        assert_eq!(bounds(range_for("Offset")), (-8.0, 12.0, 1.0));
+
+        let amount = rows.iter().find(|row| row.label == "Amount").unwrap();
+        assert_eq!(amount.control, "step");
+        assert_eq!(amount.dec_cmd.as_deref(), Some("sys:widget_setting_step:sample:amount:-1"));
+        let slider = amount.slider.as_ref().unwrap();
+        assert_eq!(slider.current, 0.15);
+        assert_eq!(slider.on_change, "sys:widget_setting_set:sample:amount:{value}");
+    }
+
+    #[test]
+    fn setting_a_number_snaps_and_clamps_before_storing_it() {
+        let (supervisor, mut cfg) = fixture();
+        for (input, expected) in [("0.32", 0.35), ("-9", 0.05), ("99", 0.52)] {
+            let value = supervisor
+                .apply_widget_setting_set("sample", "amount", input, &mut cfg.widgets)
+                .unwrap();
+            assert_eq!(value.as_f64(), Some(expected), "{input}");
+            assert_eq!(cfg.widgets.settings["sample"]["amount"], value);
+        }
+        assert!(supervisor
+            .apply_widget_setting_set("sample", "amount", "NaN", &mut cfg.widgets)
+            .is_none());
+        assert_eq!(cfg.widgets.settings["sample"]["amount"].as_f64(), Some(0.52));
+    }
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    use super::*;
+
+    #[test]
+    fn app_names_follow_the_language_when_the_app_provides_one() {
+        let m: WidgetManifest = serde_json::from_str(
+            r#"{ "id": "notify", "name": "Desktop Notifications",
+                 "i18n": { "ja": { "name": "デスクトップ通知" }, "fr": { "name": " " } } }"#,
+        )
+        .unwrap();
+        assert_eq!(m.display_name("ja"), "デスクトップ通知");
+        assert_eq!(m.display_name("ja-JP"), "デスクトップ通知");
+        assert_eq!(m.display_name("en"), "Desktop Notifications");
+        assert_eq!(m.display_name("fr"), "Desktop Notifications", "blank translation is ignored");
+        let bare: WidgetManifest = serde_json::from_str(r#"{ "id": "bare" }"#).unwrap();
+        assert_eq!(bare.display_name("ja"), "bare");
+    }
 }

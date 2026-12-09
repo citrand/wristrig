@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 /// Top-level application configuration loaded from `wristrig.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Which shape of settings file this is. A file from an older version (or one with no
+    /// number at all) is brought up to `SETTINGS_VERSION` when it is loaded.
+    #[serde(default)]
+    pub settings_version: u32,
     #[serde(default = "default_language")]
     pub language: String,
     /// When true, opens a debug console window and outputs tracing logs.
@@ -41,6 +45,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            settings_version: SETTINGS_VERSION,
             language: default_language(),
             debug_console: false,
             date_format: default_date_format(),
@@ -56,7 +61,22 @@ impl Default for AppConfig {
     }
 }
 
+/// The current shape of the settings file. Raise it together with a step in
+/// `AppConfig::bring_up_to_date` whenever a setting changes its name, unit or meaning, so
+/// people who update keep what they had set.
+pub const SETTINGS_VERSION: u32 = 1;
+
 impl AppConfig {
+    /// Carry settings written by an older version over to the current shape. Version 0 is
+    /// every file from before the number existed; nothing in it needs converting.
+    fn bring_up_to_date(&mut self) {
+        // Future steps go here, oldest first: `if self.settings_version < 2 { ... }`.
+        // A file from a newer version keeps its number: it is read as far as it is understood.
+        if self.settings_version < SETTINGS_VERSION {
+            self.settings_version = SETTINGS_VERSION;
+        }
+    }
+
     /// Load configuration from a JSON file on disk.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
         let path_ref = path.as_ref();
@@ -67,34 +87,221 @@ impl AppConfig {
         Ok(config)
     }
 
-    /// Save configuration to `<app_root>/wristrig.json` (never overwrites `wristrig.example.json`).
+    /// Save configuration to `wristrig.json` in the user data folder (see [`user_data_dir`]).
     pub fn save_user_config(&self) -> Result<()> {
-        let path = resolve_app_root().join("wristrig.json");
+        let dir = user_data_dir();
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create settings folder: {}", dir.display()))?;
+        let path = dir.join("wristrig.json");
         let json = serde_json::to_string_pretty(self)
             .context("failed to serialize AppConfig to JSON")?;
-        fs::write(&path, json)
+        write_replacing(&path, &json)
             .with_context(|| format!("failed to write config file: {}", path.display()))?;
         Ok(())
     }
 
     /// Return the path of the active config file (`wristrig.json` or `wristrig.example.json`).
     pub fn active_config_path() -> std::path::PathBuf {
-        let root = resolve_app_root();
-        let primary = root.join("wristrig.json");
+        let primary = user_data_dir().join("wristrig.json");
         if primary.exists() {
             return primary;
         }
-        root.join("wristrig.example.json")
+        resolve_app_root().join("wristrig.example.json")
     }
 
-    /// Load `wristrig.json` if present, otherwise fall back to `wristrig.example.json` or defaults.
-    pub fn load_default() -> Result<Self> {
-        let path = Self::active_config_path();
-        if path.exists() {
-            return Self::load_from_path(path);
-        }
+    /// Load the settings, or the built-in safe mode settings when the file cannot be read.
+    /// An unreadable `wristrig.json` is moved aside first, so nothing the user wrote is lost
+    /// and later saves cannot be mistaken for it.
+    pub fn load_or_safe_mode() -> (Self, Option<crate::safe_mode::Reason>) {
+        Self::load_or_safe_mode_at(&user_data_dir(), &resolve_app_root())
+    }
 
-        Ok(Self::default())
+    /// `data` holds the user's `wristrig.json`; `root` is the install folder, which older
+    /// versions kept the settings in and which ships `wristrig.example.json`.
+    pub(crate) fn load_or_safe_mode_at(data: &Path, root: &Path) -> (Self, Option<crate::safe_mode::Reason>) {
+        let primary = data.join("wristrig.json");
+        adopt_install_folder_settings(&primary, &root.join("wristrig.json"));
+        let path = if primary.exists() { primary.clone() } else { root.join("wristrig.example.json") };
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match Self::load_from_path(&path) {
+            Ok(mut cfg) => {
+                cfg.bring_up_to_date();
+                (cfg, None)
+            }
+            Err(err) => {
+                eprintln!("settings could not be loaded, starting in safe mode: {err:#}");
+                let kept_as = (path == primary).then(|| set_aside(&primary)).flatten();
+                let safe = crate::safe_mode::settings();
+                if kept_as.is_some() {
+                    // Take the file's place at once, or the next start would carry the same
+                    // unreadable file over from the install folder again.
+                    if let Ok(json) = serde_json::to_string_pretty(&safe) {
+                        let _ = write_replacing(&primary, &json);
+                    }
+                }
+                (safe, Some(crate::safe_mode::Reason::Settings { kept_as }))
+            }
+        }
+    }
+}
+
+/// Where the user's settings live: `%APPDATA%\WristRig`, so they survive unpacking a new
+/// version into a different folder. `WRISTRIG_DATA_DIR` overrides it. Development builds keep
+/// using the install folder, so they never touch the settings of an installed copy.
+pub fn user_data_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("WRISTRIG_DATA_DIR").filter(|d| !d.is_empty()) {
+        return dir.into();
+    }
+    if cfg!(debug_assertions) {
+        return resolve_app_root();
+    }
+    match std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
+        Some(base) => std::path::PathBuf::from(base).join("WristRig"),
+        None => resolve_app_root(),
+    }
+}
+
+/// First start after the settings moved out of the install folder: copy the old file across.
+/// The old file stays where it is, so an older version in that folder keeps working.
+fn adopt_install_folder_settings(primary: &Path, old: &Path) {
+    if primary == old || primary.exists() || !old.is_file() {
+        return;
+    }
+    if let Some(dir) = primary.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Err(err) = fs::copy(old, primary) {
+        eprintln!("could not carry the settings over from {}: {err}", old.display());
+    }
+}
+
+/// Write a file by writing a neighbour and renaming it over the target, so a crash or power
+/// loss in the middle leaves the old file rather than half of the new one.
+fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, contents)?;
+    fs::rename(&tmp, path).or_else(|_| {
+        // Renaming over an existing file can be refused (e.g. it is open elsewhere).
+        let direct = fs::write(path, contents);
+        let _ = fs::remove_file(&tmp);
+        direct
+    })
+}
+
+/// Move an unreadable settings file out of the way; returns the new file name.
+fn set_aside(path: &Path) -> Option<String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = format!("wristrig.broken-{stamp}.json");
+    fs::rename(path, path.with_file_name(&name)).ok().map(|_| name)
+}
+
+#[cfg(test)]
+mod safe_mode_tests {
+    #[test]
+    fn an_older_settings_file_is_brought_up_to_the_current_version() {
+        let dir = std::env::temp_dir().join(format!("wristrig-ver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wristrig.json"), r#"{ "language": "ja" }"#).unwrap();
+        let (cfg, reason) = super::AppConfig::load_or_safe_mode_at(&dir, &dir);
+        assert!(reason.is_none());
+        assert_eq!((cfg.language.as_str(), cfg.settings_version), ("ja", super::SETTINGS_VERSION));
+        std::fs::write(dir.join("wristrig.json"), r#"{ "settings_version": 99 }"#).unwrap();
+        assert_eq!(super::AppConfig::load_or_safe_mode_at(&dir, &dir).0.settings_version, 99);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use super::*;
+    use crate::safe_mode::{Reason, THEME_ID};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("wristrig-cfg-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn readable_settings_load_normally_and_old_files_gain_new_defaults() {
+        let dir = scratch("ok");
+        fs::write(dir.join("wristrig.json"), r#"{ "language": "ja", "theme": { "active": "mine" } }"#).unwrap();
+        let (cfg, reason) = AppConfig::load_or_safe_mode_at(&dir, &dir);
+        assert_eq!(reason, None);
+        assert_eq!((cfg.language.as_str(), cfg.skin.active.as_str()), ("ja", "mine"));
+        assert!(cfg.theme_date_format, "a field the old file does not have takes its default");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_settings_start_safe_mode_and_are_kept_aside() {
+        let dir = scratch("broken");
+        fs::write(dir.join("wristrig.json"), "{ \"language\": \"ja\", ").unwrap();
+        let (cfg, reason) = AppConfig::load_or_safe_mode_at(&dir, &dir);
+        assert_eq!(cfg.skin.active, THEME_ID);
+        let Some(Reason::Settings { kept_as: Some(name) }) = reason else { panic!("{reason:?}") };
+        // Readable settings take its place, so the next start does not trip over it again.
+        let (again, reason) = AppConfig::load_or_safe_mode_at(&dir, &dir);
+        assert_eq!((again.skin.active.as_str(), reason), (THEME_ID, None));
+        assert_eq!(fs::read_to_string(dir.join(&name)).unwrap(), "{ \"language\": \"ja\", ");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_in_the_install_folder_are_carried_over_once() {
+        let dir = scratch("adopt");
+        let (data, root) = (dir.join("data").join("WristRig"), dir.join("install"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("wristrig.json"), r#"{ "language": "ja", "apps": { "settings": { "media": { "step": 5 } } } }"#).unwrap();
+
+        let (cfg, reason) = AppConfig::load_or_safe_mode_at(&data, &root);
+        assert_eq!(reason, None);
+        assert_eq!(cfg.language, "ja");
+        assert_eq!(cfg.widgets.settings["media"]["step"], 5, "app settings travel with the file");
+        assert!(root.join("wristrig.json").exists(), "the old file is left for older versions");
+
+        // From now on the user data folder wins; a stale file in another install changes nothing.
+        fs::write(data.join("wristrig.json"), r#"{ "language": "en" }"#).unwrap();
+        let other = dir.join("other-install");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("wristrig.json"), r#"{ "language": "ja" }"#).unwrap();
+        assert_eq!(AppConfig::load_or_safe_mode_at(&data, &other).0.language, "en");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_install_without_user_settings_uses_the_shipped_example() {
+        let dir = scratch("example");
+        let (data, root) = (dir.join("data"), dir.join("install"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("wristrig.example.json"), r#"{ "language": "ja" }"#).unwrap();
+        let (cfg, reason) = AppConfig::load_or_safe_mode_at(&data, &root);
+        assert_eq!((cfg.language.as_str(), reason), ("ja", None));
+        assert!(!data.join("wristrig.json").exists(), "nothing is written until the user changes something");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_settings_file_is_a_first_start_not_safe_mode() {
+        let dir = scratch("none");
+        let (cfg, reason) = AppConfig::load_or_safe_mode_at(&dir, &dir);
+        assert_eq!(reason, None);
+        assert_ne!(cfg.skin.active, THEME_ID);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_replaces_the_file_whole_and_leaves_no_temporary() {
+        let dir = scratch("save");
+        let path = dir.join("wristrig.json");
+        fs::write(&path, "old").unwrap();
+        write_replacing(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(!dir.join("wristrig.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -476,15 +683,15 @@ pub enum ActionTransport {
 }
 
 fn default_skin_name() -> String {
-    "vision-glass".to_string()
+    "riot".to_string()
 }
 
 fn default_theme_name() -> String {
-    "blue".to_string()
+    "acid".to_string()
 }
 
 fn default_skin_state() -> String {
-    "compact".to_string()
+    "face".to_string()
 }
 
 fn default_widget_ws_port() -> u16 {
@@ -610,7 +817,10 @@ fn default_core_repo() -> String {
 }
 
 fn default_catalog_urls() -> Vec<String> {
-    vec!["https://raw.githubusercontent.com/citrand/wristrig/main/registry.json".to_string()]
+    vec![
+        "https://raw.githubusercontent.com/citrand/wristrig/main/registry.json".to_string(),
+        "https://raw.githubusercontent.com/citrand/wristrig-themes/main/registry.json".to_string(),
+    ]
 }
 
 fn default_language() -> String {

@@ -19,11 +19,12 @@ use tracing::{info, warn};
 use crate::config::SkinConfig;
 use crate::config::WristConfig;
 use crate::skin::d2d::{scale_about, ImageFit, UiDrawCmd};
+use crate::skin::fonts::{self, TextLayout, TextStyle, ThemeFont};
 use crate::skin::transition::{self, TransitionFrame};
 use crate::skin::surface::SurfaceReaderCache;
 use crate::skin::{BoxProps, FloatingWindowDef, SkinAnchor, SkinManifest, SkinNode, parse_hex_rgba};
 use crate::vr::overlay::VrPointerEvent;
-use crate::widgets::manager::APP_SECTION_PREFIX;
+use crate::widgets::manager::{APP_SECTION_PREFIX, NumericSettingRange, SettingSlider};
 use crate::widgets::store::WidgetStateStore;
 
 /// Command emitted by the declarative skin engine when a button is clicked in VR.
@@ -74,9 +75,50 @@ struct SliderHitRect {
     y: f32,
     w: f32,
     h: f32,
-    min: f32,
-    max: f32,
+    range: SliderRange,
+    /// Command sent for each new value during a settings drag (see `SettingSlider`).
+    preview_cmd: Option<String>,
     on_change: String,
+}
+
+const SLIDER_KNOB_RADIUS: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy)]
+enum SliderRange {
+    Continuous { min: f32, max: f32 },
+    Setting(NumericSettingRange),
+}
+
+impl SliderHitRect {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let pad = match self.range {
+            SliderRange::Continuous { .. } => 0.0,
+            SliderRange::Setting(_) => SLIDER_KNOB_RADIUS,
+        };
+        x >= self.x - pad && x <= self.x + self.w + pad && y >= self.y && y <= self.y + self.h
+    }
+
+    fn setting_value_at(&self, x: f32) -> Option<f64> {
+        let SliderRange::Setting(range) = self.range else {
+            return None;
+        };
+        let t = f64::from(((x - self.x) / self.w).clamp(0.0, 1.0));
+        range.snap(range.min + (range.max - range.min) * t)
+    }
+
+    fn continuous_command_at(&self, x: f32) -> Option<String> {
+        let SliderRange::Continuous { min, max } = self.range else {
+            return None;
+        };
+        let t = ((x - self.x) / self.w.max(1.0)).clamp(0.0, 1.0);
+        let val = min + (max - min) * t;
+        Some(self.on_change.replace("{value}", &format!("{val:.1}")))
+    }
+}
+
+struct ActiveSlider {
+    hit: SliderHitRect,
+    preview: Option<f64>,
 }
 
 /// Pure-Rust Flexbox skin renderer with 90Hz fade/height/hover animations.
@@ -87,6 +129,7 @@ pub struct NativeSkinRenderer {
     modal_fade: f32,
     theme_order: Vec<String>,
     active_theme: String,
+    window_palette: HashMap<String, String>,
     active_settings_category: String,
     settings_dropdown: Option<(String, String, Vec<String>, String)>,
     settings_dropdown_candidates: Vec<(String, String, Vec<String>, String)>,
@@ -108,7 +151,7 @@ pub struct NativeSkinRenderer {
     board_geom: Option<(f32, f32, f32, f32, usize, usize, f32)>,
     board_dragging: Option<(usize, f32, f32, f32, f32, std::time::Instant, bool)>,
     slider_rects: Vec<SliderHitRect>,
-    active_slider: Option<SliderHitRect>,
+    active_slider: Option<ActiveSlider>,
     node_dropdown: Option<(f32, f32, f32, String, String, Vec<String>, String)>,
     node_dropdown_candidates: Vec<(f32, f32, f32, String, String, Vec<String>, String)>,
     state_fade: f32,
@@ -125,6 +168,9 @@ pub struct NativeSkinRenderer {
     backdrop_opacity: f32,
     /// Picture folders shown by `image` nodes, keyed by folder.
     slideshows: HashMap<std::path::PathBuf, Slideshow>,
+    /// App grids with more than one page, as `(x, y, w, h, page, pages)`: a sideways swipe that
+    /// starts inside one turns its page.
+    paged_grids: Vec<(f32, f32, f32, f32, usize, usize)>,
     animated_height: f32,
     target_height: f32,
     hit_rects: Vec<HitRect>,
@@ -138,6 +184,7 @@ pub struct NativeSkinRenderer {
     gpu_mode: bool,
     draw_cmds: Vec<UiDrawCmd>,
     dirty: bool,
+    theme_fonts: HashMap<String, ThemeFont>,
     font_ui: FontVec,
     font_mono: FontVec,
 }
@@ -185,6 +232,7 @@ impl NativeSkinRenderer {
             modal_fade: 0.0,
             theme_order,
             active_theme,
+            window_palette: HashMap::new(),
             active_settings_category: "DISPLAY".to_string(),
             settings_dropdown: None,
             settings_dropdown_candidates: Vec::new(),
@@ -214,6 +262,7 @@ impl NativeSkinRenderer {
             cascade: None,
             backdrop_opacity: 1.0,
             slideshows: HashMap::new(),
+            paged_grids: Vec::new(),
             animated_height: 0.0,
             target_height: 0.0,
             hit_rects: Vec::new(),
@@ -227,6 +276,7 @@ impl NativeSkinRenderer {
             gpu_mode: false,
             draw_cmds: Vec::new(),
             dirty: true,
+            theme_fonts: HashMap::new(),
             font_ui,
             font_mono,
         })
@@ -258,6 +308,7 @@ impl NativeSkinRenderer {
             hot_reload: false,
         };
         let mut r = Self::new(sub_manifest, &cfg)?;
+        r.window_palette = win_def.palette.clone();
         r.state_fade = 0.0;
         Ok(r)
     }
@@ -307,6 +358,14 @@ impl NativeSkinRenderer {
         self.dirty = true;
     }
 
+    /// The `(page, pages)` of the paged app grid under a point, if any.
+    fn paged_grid_at(&self, px: f32, py: f32) -> Option<(usize, usize)> {
+        self.paged_grids
+            .iter()
+            .find(|(x, y, w, h, _, _)| px >= *x && px <= x + w && py >= *y && py <= y + h)
+            .map(|(_, _, _, _, page, pages)| (*page, *pages))
+    }
+
     /// Date format the active theme fixes for itself, if any.
     pub fn theme_date_format(&self) -> Option<&str> {
         self.manifest.date_format.as_deref()
@@ -317,12 +376,27 @@ impl NativeSkinRenderer {
     }
 
     pub fn set_theme_dir(&mut self, dir: std::path::PathBuf) {
+        self.theme_fonts.clear();
+        for (name, path) in &self.manifest.fonts.clone() {
+            if matches!(name.as_str(), "ui" | "mono") { continue; }
+            match fonts::load(&dir, path) {
+                Ok(font) => { self.theme_fonts.insert(name.clone(), font); }
+                Err(_) => {
+                    // A face and its floating windows may load the same missing alias.
+                    use std::sync::{Mutex, OnceLock};
+                    static WARNED: OnceLock<Mutex<std::collections::HashSet<(std::path::PathBuf, String)>>> = OnceLock::new();
+                    if WARNED.get_or_init(Default::default).lock().unwrap().insert((dir.clone(), name.clone())) {
+                        warn!(font = %name, "theme font unavailable, using ui");
+                    }
+                }
+            }
+        }
         self.theme_dir = Some(dir);
         self.dirty = true;
     }
 
     /// Set how solid the panel background is (0 = cards invisible, 1 = as the theme draws them).
-    /// Only `row` / `col` cards and pictures marked `backdrop` follow it.
+    /// Cards (including opt-in embed placeholders) and backdrop pictures follow it.
     pub fn set_backdrop_opacity(&mut self, opacity: f32) {
         let opacity = opacity.clamp(0.0, 1.0);
         if (self.backdrop_opacity - opacity).abs() > 0.001 {
@@ -335,7 +409,7 @@ impl NativeSkinRenderer {
         self.theme_dir.as_ref()
     }
 
-    pub fn reload_manifest(&mut self, manifest: SkinManifest) {
+    pub fn reload_manifest(&mut self, manifest: SkinManifest, theme_dir: std::path::PathBuf) {
         let mut theme_order: Vec<String> = manifest.themes.keys().cloned().collect();
         theme_order.sort();
         if !theme_order.is_empty() {
@@ -355,6 +429,7 @@ impl NativeSkinRenderer {
             }
         }
         self.manifest = manifest;
+        self.set_theme_dir(theme_dir);
         self.state_fade = 0.0;
         self.trans_effect = "fade".to_string();
         self.outgoing = None;
@@ -581,12 +656,20 @@ impl NativeSkinRenderer {
     pub fn handle_pointer(&mut self, ev: VrPointerEvent) -> Option<SkinUiCommand> {
         match ev {
             VrPointerEvent::Move { hand, x, y } => {
-                if let Some(ref sl) = self.active_slider.clone() {
-                    let t = ((x - sl.x) / sl.w.max(1.0)).clamp(0.0, 1.0);
-                    let val = sl.min + (sl.max - sl.min) * t;
-                    let cmd = sl.on_change.replace("{value}", &format!("{val:.1}"));
-                    self.dirty = true;
-                    return self.execute_command(&cmd);
+                if let Some(sl) = &mut self.active_slider {
+                    if let Some(value) = sl.hit.setting_value_at(x) {
+                        if sl.preview != Some(value) {
+                            sl.preview = Some(value);
+                            self.dirty = true;
+                            if let Some(cmd) = sl.hit.preview_cmd.as_ref().map(|c| c.replace("{value}", &value.to_string())) {
+                                return self.execute_command(&cmd);
+                            }
+                        }
+                    } else if let Some(cmd) = sl.hit.continuous_command_at(x) {
+                        self.dirty = true;
+                        return self.execute_command(&cmd);
+                    }
+                    return None;
                 }
                 if let Some((idx, sx, sy, _, _, pressed_at, active)) = self.board_dragging {
                     let dist = (x - sx).hypot(y - sy);
@@ -650,7 +733,10 @@ impl NativeSkinRenderer {
                 }
                 None
             }
-            VrPointerEvent::ButtonDown { x, y, .. } => {
+            VrPointerEvent::ButtonDown { x, y, button } => {
+                if self.active_slider.as_ref().is_some_and(|sl| sl.preview.is_some()) {
+                    return None;
+                }
                 if let Some(sr) = self
                     .surface_rects
                     .iter()
@@ -666,19 +752,21 @@ impl NativeSkinRenderer {
                         value: Some(serde_json::json!({ "u": u, "v": v })),
                     });
                 }
-                if let Some(sl) = self
+                if let Some(hit) = self
                     .slider_rects
                     .iter()
                     .rev()
-                    .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+                    .find(|r| r.contains(x, y))
                     .cloned()
                 {
-                    let t = ((x - sl.x) / sl.w.max(1.0)).clamp(0.0, 1.0);
-                    let val = sl.min + (sl.max - sl.min) * t;
-                    let cmd = sl.on_change.replace("{value}", &format!("{val:.1}"));
-                    self.active_slider = Some(sl);
+                    if matches!(hit.range, SliderRange::Setting(_)) && button != 1 {
+                        return None;
+                    }
+                    let preview = hit.setting_value_at(x);
+                    let cmd = hit.continuous_command_at(x);
+                    self.active_slider = Some(ActiveSlider { hit, preview });
                     self.dirty = true;
-                    return self.execute_command(&cmd);
+                    return cmd.and_then(|cmd| self.execute_command(&cmd));
                 }
                 let hit_cmd = self.hit_test(x, y).map(|r| r.command.clone());
                 if let Some(ref cmd_str) = hit_cmd {
@@ -707,7 +795,10 @@ impl NativeSkinRenderer {
                                 || s.up.is_some()
                                 || s.down.is_some()
                         })
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    || (!self.board_edit_mode
+                        && self.node_dropdown.is_none()
+                        && self.paged_grid_at(x, y).is_some());
                 if swipe_active {
                     self.pending_swipe = Some((x, y, x, y, std::time::Instant::now(), false, hit_cmd));
                     return None;
@@ -734,9 +825,12 @@ impl NativeSkinRenderer {
                 self.execute_command(&cmd_str)
             }
             VrPointerEvent::ButtonUp { x, y, .. } => {
-                if self.active_slider.take().is_some() {
+                if let Some(sl) = self.active_slider.take() {
                     self.dirty = true;
-                    return None;
+                    // Settings drags preview locally and dispatch once on release.
+                    let value = sl.hit.setting_value_at(x).or(sl.preview)?;
+                    let cmd = sl.hit.on_change.replace("{value}", &value.to_string());
+                    return self.execute_command(&cmd);
                 }
                 if let Some((idx, _, _, _, _, _, active)) = self.board_dragging.take() {
                     self.dirty = true;
@@ -771,6 +865,14 @@ impl NativeSkinRenderer {
                     let dx = x - sx;
                     let dy = y - sy;
                     if dragging {
+                        // A sideways swipe that began inside a paged app grid turns its page
+                        // instead of changing the screen.
+                        if dx.abs() >= 24.0 && dx.abs() > dy.abs() * 1.1 {
+                            if let Some((page, pages)) = self.paged_grid_at(sx, sy) {
+                                let next = if dx < 0.0 { (page + 1) % pages } else { (page + pages - 1) % pages };
+                                return self.execute_command(&format!("set_grid_page:{next}"));
+                            }
+                        }
                         if let Some(sw) = self.manifest.swipe.clone() {
                         let thresh = sw.threshold_px.max(24.0);
                         let sw_style = self.manifest.animation.swipe_transition.as_str();
@@ -973,6 +1075,9 @@ impl NativeSkinRenderer {
         }
         if let Some(win_id) = cmd.strip_prefix("toggle_window:") {
             return Some(SkinUiCommand::ToggleWindow(win_id.to_string()));
+        }
+        if let Some(rest) = cmd.strip_prefix("text_input:") {
+            return text_input_command(rest);
         }
         if let Some(widget_id) = cmd.strip_prefix("toggle_widget_float:") {
             return Some(SkinUiCommand::ToggleWidgetFloat(widget_id.to_string()));
@@ -1182,6 +1287,7 @@ impl NativeSkinRenderer {
         self.dirty = false;
         self.last_store_version = store.version_for_namespaces(&self.watched_namespaces);
         self.hit_rects.clear();
+        self.paged_grids.clear();
         self.surface_rects.clear();
         self.surface_names.clear();
         self.slider_rects.clear();
@@ -1273,6 +1379,7 @@ impl NativeSkinRenderer {
                         0.0,
                     );
                     self.hit_rects.clear();
+        self.paged_grids.clear();
                     self.hit_rects.push(HitRect {
                         x: 0.0,
                         y: 0.0,
@@ -1341,6 +1448,7 @@ impl NativeSkinRenderer {
             let vis_h = self.animated_height.max(240.0).min(canvas_h);
             // Clicking outside closes the dropdown.
             self.hit_rects.clear();
+        self.paged_grids.clear();
             self.hit_rects.push(HitRect {
                 x: 0.0,
                 y: 0.0,
@@ -1494,6 +1602,7 @@ impl NativeSkinRenderer {
         }
         let my_idx = plan.len();
         plan.push(BuiltNode {
+            measured_text: None,
             taffy_id: NodeId::from(0u64),
             node: node.clone(),
             children_indices: Vec::new(),
@@ -1529,7 +1638,7 @@ impl NativeSkinRenderer {
                 }
             }
             SkinNode::WidgetEmbed {
-                widget_id, variant, ..
+                widget_id, variant, card, solid, ..
             } => {
                 let embed_node = match (widget_id.as_deref(), variant.as_deref()) {
                     (Some(wid), Some(var)) => self
@@ -1570,7 +1679,13 @@ impl NativeSkinRenderer {
                         keys.first().and_then(|k| self.widget_embeds.get(*k)).cloned()
                     }
                 };
-                if let Some(sub) = embed_node {
+                if let Some(mut sub) = embed_node {
+                    // The populated embed owns its outer card. Override only that root.
+                    if let SkinNode::Row { card: fill, solid: fixed, .. }
+                        | SkinNode::Col { card: fill, solid: fixed, .. } = &mut sub {
+                        if !card { *fill = None; }
+                        if let Some(solid) = solid { *fixed = *solid; }
+                    }
                     let c_idx = plan.len();
                     if let Some(cid) =
                         self.build_taffy_node(taffy, plan, &sub, store, in_state_switch)
@@ -1583,15 +1698,17 @@ impl NativeSkinRenderer {
             _ => {}
         }
 
-        let style = self.node_to_taffy_style(node, store);
+        let (style, text) = self.node_to_taffy_style(node, store);
+        plan[my_idx].measured_text = text;
         let taffy_id = taffy.new_with_children(style, &child_taffy_ids).ok()?;
         plan[my_idx].taffy_id = taffy_id;
         plan[my_idx].children_indices = child_plan_indices;
         Some(taffy_id)
     }
 
-    fn node_to_taffy_style(&self, node: &SkinNode, store: &WidgetStateStore) -> Style {
+    fn node_to_taffy_style(&self, node: &SkinNode, store: &WidgetStateStore) -> (Style, Option<MeasuredText>) {
         let mut s = Style::default();
+        let mut measured = None;
         match node {
             SkinNode::Row {
                 box_props,
@@ -1642,15 +1759,17 @@ impl NativeSkinRenderer {
                 text,
                 size,
                 font,
+                letter_spacing,
+                weight,
+                italic,
+                case,
                 ..
             } => {
-                let expanded = store.render_template(text);
-                let f = if font.as_deref() == Some("mono") {
-                    &self.font_mono
-                } else {
-                    &self.font_ui
-                };
-                let tw = measure_text_width(f, &expanded, *size).ceil() + 2.0;
+                let expanded = apply_case(store.render_template(text), case.as_deref());
+                let style = TextStyle { spacing: *letter_spacing, weight: *weight, italic: *italic };
+                let (width, layout) = self.measure_theme_text(font.as_deref(), &expanded, *size, style);
+                measured = Some(MeasuredText { expanded, width, layout });
+                let tw = width.ceil() + 2.0;
                 let th = (*size * 1.25).ceil();
                 s.size = Size {
                     width: box_props.w.map(length).unwrap_or_else(|| length(tw)),
@@ -1687,6 +1806,28 @@ impl NativeSkinRenderer {
                 s.size = Size {
                     width: length(box_props.w.unwrap_or(*size)),
                     height: length(box_props.h.unwrap_or(*size)),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Line { box_props, dir, thickness, .. } => {
+                let across = (*thickness).max(1.0) + 2.0;
+                let vertical = dir.as_deref() == Some("v");
+                s.size = Size {
+                    width: box_props.w.map(length).unwrap_or(if vertical { length(across) } else { Dimension::Auto }),
+                    height: box_props.h.map(length).unwrap_or(if vertical { Dimension::Auto } else { length(across) }),
+                };
+                if let Some(fl) = box_props.flex {
+                    s.flex_grow = fl;
+                    s.flex_basis = length(0.0_f32);
+                }
+            }
+            SkinNode::Arc { box_props, .. } => {
+                s.size = Size {
+                    width: length(box_props.w.unwrap_or(64.0)),
+                    height: length(box_props.h.unwrap_or(64.0)),
                 };
                 if let Some(fl) = box_props.flex {
                     s.flex_grow = fl;
@@ -1835,7 +1976,7 @@ impl NativeSkinRenderer {
             }
         }
         apply_free_position(&mut s, node);
-        s
+        (s, measured)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1872,6 +2013,13 @@ impl NativeSkinRenderer {
             *max_bottom = max_bottom.max(y + h);
         }
 
+        let additive = self.gpu_mode && match &item.node {
+            SkinNode::Row { box_props, card: Some(_), .. } | SkinNode::Col { box_props, card: Some(_), .. }
+            | SkinNode::Text { box_props, .. } | SkinNode::Image { box_props, .. }
+            | SkinNode::Line { box_props, .. } | SkinNode::Arc { box_props, .. } => box_props.blend.as_deref() == Some("add"),
+            _ => false,
+        };
+        if additive { self.draw_cmds.push(UiDrawCmd::SetAdditive(true)); }
         match &item.node {
             SkinNode::Row {
                 card,
@@ -1922,6 +2070,7 @@ impl NativeSkinRenderer {
                         self.draw_rounded_card(x, y, w, h, r, fill, border_c, 1.2);
                     }
                 }
+                if additive { self.draw_cmds.push(UiDrawCmd::SetAdditive(false)); }
                 // `"cascade"`: the children of the screen root rise in one after another.
                 let cascade_t = match self.cascade {
                     Some((root, t)) if root == idx => {
@@ -2000,26 +2149,48 @@ impl NativeSkinRenderer {
             }
             SkinNode::Spacer { .. } => {}
             SkinNode::Text {
-                text,
                 size,
                 font,
+                letter_spacing,
                 color,
                 align,
+                outline,
+                outline_width,
+                glow,
+                glow_radius,
+                shadow,
+                shadow_offset,
                 ..
             } => {
-                let expanded = store.render_template(text);
+                let measured = item.measured_text.as_ref().expect("text node measured during layout");
+                let expanded = &measured.expanded;
+                let layout = &measured.layout;
+                let width = measured.width;
                 let c = scale_alpha(resolve_color(color.as_deref().unwrap_or("text"), palette), opacity);
-                let f = if font.as_deref() == Some("mono") {
-                    &self.font_mono
-                } else {
-                    &self.font_ui
+                let draw_x = match align.as_deref() {
+                    Some("center") => x + (w - width) * 0.5,
+                    Some("right") => x + w - width,
+                    _ => x,
                 };
-                let draw_x = if align.as_deref() == Some("center") {
-                    x + (w - measure_text_width(f, &expanded, *size)) * 0.5
-                } else {
-                    x
-                };
-                self.draw_text(font.as_deref() == Some("mono"), &expanded, draw_x, y, *size, c);
+                let mono = font.as_deref() == Some("mono");
+                if let Some(token) = glow {
+                    let rgba = scale_alpha(resolve_color(token, palette), opacity);
+                    if self.gpu_mode && rgba[3] > 0 {
+                        // The light follows the letters when the font is shifted in its line.
+                        let lit_y = y + font.as_deref().and_then(|n| self.theme_fonts.get(n)).map_or(0.0, |f| f.shift_y * *size);
+                        let source = UiDrawCmd::Text { text: expanded.clone(), x: draw_x, y: lit_y, size: *size, mono, layout: layout.clone(), rgba };
+                        self.push_glow(source, glow_radius.unwrap_or(size / 3.0), lit_y + size * 1.25, max_bottom);
+                    }
+                }
+                let behind = text_fx_layers(
+                    *size,
+                    shadow.as_deref().map(|sh| (scale_alpha(resolve_color(sh, palette), opacity), *shadow_offset)),
+                    outline.as_deref().map(|o| (scale_alpha(resolve_color(o, palette), opacity), *outline_width)),
+                );
+                for (dx, dy, rgba) in behind {
+                    self.draw_theme_text(font.as_deref(), expanded, draw_x + dx, y + dy, *size, rgba, *letter_spacing, layout.clone());
+                }
+                self.draw_theme_text(font.as_deref(), expanded, draw_x, y, *size, c, *letter_spacing, layout.clone());
             }
             SkinNode::Bar {
                 value_key, color, ..
@@ -2050,6 +2221,9 @@ impl NativeSkinRenderer {
                 borderless,
                 active_state,
                 font_size,
+                font,
+                text_color,
+                text_align,
                 on_click,
                 ..
             } => {
@@ -2103,30 +2277,43 @@ impl NativeSkinRenderer {
 
                 let lbl_text = store.render_template(label);
                 let show_status_sub = status_key.is_some() && h > 48.0;
-                let is_centered = (matches!(shape.as_deref(), Some("circle") | Some("pill"))
-                    || (status_key.is_some() && h <= 48.0))
-                    && badge.is_none()
-                    && sublabel.is_none()
-                    && !show_status_sub;
+                let plain = badge.is_none() && sublabel.is_none() && !show_status_sub;
+                let is_centered = match text_align.as_deref() {
+                    Some("center") => plain,
+                    Some("left") => false,
+                    _ => {
+                        (matches!(shape.as_deref(), Some("circle") | Some("pill"))
+                            || (status_key.is_some() && h <= 48.0))
+                            && plain
+                    }
+                };
+                let label_rgba = scale_alpha(
+                    text_color.as_deref().map(|c| resolve_color(c, palette)).unwrap_or(palette.text),
+                    opacity,
+                );
 
                 if is_centered {
                     let lbl_size = font_size.unwrap_or(if h <= 56.0 { 14.0 } else { 16.0 });
-                    let tw = measure_text_width(&self.font_ui, &lbl_text, lbl_size);
+                    let (tw, layout) = self.measure_theme_text(font.as_deref(), &lbl_text, lbl_size, 0.0);
                     let tx = x + (w - tw) * 0.5;
                     let ty = y + (h - lbl_size) * 0.46;
-                    self.draw_text(false,
+                    self.draw_theme_text(font.as_deref(),
                         &lbl_text,
                         tx,
                         ty,
                         lbl_size,
-                        scale_alpha(palette.text, opacity),
+                        label_rgba, 0.0, layout,
                     );
                 } else {
+                    let secondary_font = font.as_deref().or(Some("mono"));
+                    let mut draw_label = |name: Option<&str>, label: &str, ty, size, rgba| {
+                        let layout = self.shape_theme_text(name, label, size, 0.0);
+                        self.draw_theme_text(name, label, x + 14.0, ty, size, rgba, 0.0, layout);
+                    };
                     let mut ty = y + 10.0;
                     if let Some(b) = badge {
-                        self.draw_text(true,
+                        draw_label(secondary_font,
                             &store.render_template(b),
-                            x + 14.0,
                             ty,
                             11.0,
                             scale_alpha(palette.accent, opacity),
@@ -2143,26 +2330,19 @@ impl NativeSkinRenderer {
                     if badge.is_none() && sublabel.is_none() && status_key.is_none() {
                         ty = y + (h - lbl_size) * 0.45;
                     }
-                    self.draw_text(false,
-                        &truncate_str(&lbl_text, 16),
-                        x + 14.0,
-                        ty,
-                        lbl_size,
-                        scale_alpha(palette.text, opacity),
-                    );
+                    let label = truncate_str(&lbl_text, 16);
+                    draw_label(font.as_deref(), &label, ty, lbl_size, label_rgba);
                     if let Some(sub) = sublabel {
                         let sub_text = store.render_template(sub);
-                        self.draw_text(true,
+                        draw_label(secondary_font,
                             &truncate_str(&sub_text, 18),
-                            x + 14.0,
                             ty + 22.0,
                             11.0,
                             scale_alpha(status_color, opacity),
                         );
                     } else if !status_val.is_empty() {
-                        self.draw_text(true,
+                        draw_label(secondary_font,
                             &truncate_str(&status_val, 18),
-                            x + 14.0,
                             ty + 22.0,
                             11.0,
                             scale_alpha(status_color, opacity),
@@ -2454,6 +2634,7 @@ impl NativeSkinRenderer {
 
                     // Draw clickable page dot indicators (Android launcher style) at bottom.
                     if has_pager {
+                        self.paged_grids.push((x, y, w, h, page, total_pages));
                         let dot_spacing = 18.0;
                         let total_dots_w = (total_pages as f32 - 1.0) * dot_spacing;
                         let dots_start_x = x + w * 0.5 - total_dots_w * 0.5;
@@ -2607,19 +2788,14 @@ impl NativeSkinRenderer {
                     }
                 }
             }
-            SkinNode::WidgetEmbed { empty_text, .. } => {
+            SkinNode::WidgetEmbed { empty_text, card, solid, .. } => {
                 if item.children_indices.is_empty() {
                     if let Some(msg) = empty_text {
-                        self.draw_rounded_card(
-                            x,
-                            y,
-                            w,
-                            h,
-                            default_radius,
-                            scale_alpha(palette.surface, opacity),
-                            scale_alpha(palette.border, opacity),
-                            1.0,
-                        );
+                        if *card {
+                            let alpha = if solid.unwrap_or(true) { opacity } else { opacity * self.backdrop_opacity };
+                            self.draw_rounded_card(x, y, w, h, default_radius,
+                                scale_alpha(palette.surface, alpha), scale_alpha(palette.border, alpha), 1.0);
+                        }
                         self.draw_text(false, msg, x + 16.0, y + (h - 14.0) * 0.5, 13.0, scale_alpha(palette.muted, opacity));
                     }
                 } else {
@@ -3134,6 +3310,8 @@ impl NativeSkinRenderer {
                 backdrop,
                 fit,
                 interval_secs,
+                tint,
+                radius,
                 ..
             } => {
                 let opacity = if *backdrop { opacity * self.backdrop_opacity } else { opacity };
@@ -3148,6 +3326,8 @@ impl NativeSkinRenderer {
                     };
                     let fit = ImageFit::parse(fit.as_deref().unwrap_or("stretch"));
                     let alpha = opacity * img_op.clamp(0.0, 1.0);
+                    let tint = tint.as_deref().map(|t| resolve_color(t, palette));
+                    let radius = radius.unwrap_or(0.0).max(0.0);
                     // (picture, opacity) pairs to draw, back to front.
                     let mut layers: Vec<(std::path::PathBuf, f32)> = Vec::new();
                     if resolved.is_dir() {
@@ -3180,6 +3360,8 @@ impl NativeSkinRenderer {
                             h,
                             opacity: layer_alpha,
                             fit,
+                            tint,
+                            radius,
                         });
                     }
                 }
@@ -3378,15 +3560,15 @@ impl NativeSkinRenderer {
                 let tab_st = tab_style.as_deref().unwrap_or("pill");
                 let tab_base_col = tab_bg
                     .as_deref()
-                    .map(|h| parse_hex_rgba(h, palette.button_bg))
+                    .map(|h| resolve_color_or(h, palette, palette.button_bg))
                     .unwrap_or(palette.button_bg);
                 let tab_act_col = tab_active_bg
                     .as_deref()
-                    .map(|h| parse_hex_rgba(h, with_alpha(palette.accent, 195)))
+                    .map(|h| resolve_color_or(h, palette, with_alpha(palette.accent, 195)))
                     .unwrap_or_else(|| with_alpha(palette.accent, 195));
                 let row_base_col = row_bg
                     .as_deref()
-                    .map(|h| parse_hex_rgba(h, palette.button_bg))
+                    .map(|h| resolve_color_or(h, palette, palette.button_bg))
                     .unwrap_or(palette.button_bg);
 
                 // Compute content rect & draw category tabs according to `tab_position`.
@@ -4161,60 +4343,80 @@ impl NativeSkinRenderer {
                                 1.0,
                             );
 
-                            self.draw_text(
-                                false,
-                                &truncate_str(label, if cols == 2 { 13 } else { 22 }),
-                                rx + 12.0,
-                                ry + (row_h - 16.0) * 0.5,
-                                if cols == 2 { 13.5 } else { 15.5 },
-                                scale_alpha(palette.text, opacity),
-                            );
+                            let label_t = truncate_str(label, if cols == 2 { 13 } else { 22 });
+                            let label_x = rx + 12.0;
+                            let label_y = ry + (row_h - 16.0) * 0.5;
+                            let label_size = if cols == 2 { 13.5 } else { 15.5 };
+                            let text_color = scale_alpha(palette.text, opacity);
 
                             if control == "step" {
-                                let btn_w = 42.0;
+                                let btn_w = 42.0_f32.min(rw * 0.25);
                                 let btn_h = 32.0;
                                 let btn_y = ry + (row_h - btn_h) * 0.5;
                                 let inc_x = rx + rw - btn_w - 8.0;
-                                let val_w = 74.0;
+                                let val_w = 74.0_f32.min(rw * 0.22);
                                 let val_x = inc_x - val_w - 4.0;
-                                let dec_x = val_x - btn_w - 4.0;
-
-                                if let Some(dec_cmd) = it.get("dec_cmd").and_then(Value::as_str) {
-                                    let ht = self.hover_progress.get(dec_cmd).copied().unwrap_or(0.0);
-                                    self.draw_rounded_card(
-                                        dec_x,
-                                        btn_y,
-                                        btn_w,
-                                        btn_h,
-                                        btn_h * 0.5,
-                                        scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, ht), opacity),
-                                        scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
-                                        1.0 + 0.4 * ht,
-                                    );
-                                    self.draw_text(false, "-", dec_x + 17.0, btn_y + 6.0, 18.0, scale_alpha(palette.text, opacity));
-                                    self.hit_rects.push(HitRect {
-                                        x: dec_x,
-                                        y: btn_y,
-                                        w: btn_w,
-                                        h: btn_h,
-                                        command: dec_cmd.to_string(),
-                                    });
+                                let mut dec_x = val_x - btn_w - 4.0;
+                                let mut preview_text = None;
+                                let slider: Option<SettingSlider> = it.get("slider")
+                                    .and_then(|data| serde::Deserialize::deserialize(data).ok());
+                                if let Some(slider) = slider.filter(|s| s.range.is_valid()) {
+                                    let track_pad = SLIDER_KNOB_RADIUS + 4.0;
+                                    let min_track_w = 36.0;
+                                    let label_budget = val_x - label_x - btn_w - 6.0
+                                        - 2.0 * track_pad - min_track_w;
+                                    let label_w = measure_text_width(&self.font_ui, &label_t, label_size)
+                                        .min(rw * 0.38);
+                                    if label_budget >= label_w.min(52.0) {
+                                        dec_x = label_x + label_w.min(label_budget) + 6.0;
+                                        let track_x = dec_x + btn_w + track_pad;
+                                        let track_w = val_x - track_pad - track_x;
+                                        let preview = self.active_slider.as_ref()
+                                            .filter(|active| active.hit.on_change == slider.on_change)
+                                            .and_then(|active| active.preview);
+                                        let current = preview.unwrap_or(slider.current);
+                                        let frac = ((current - slider.range.min)
+                                            / (slider.range.max - slider.range.min))
+                                            .clamp(0.0, 1.0) as f32;
+                                        preview_text = preview.map(|v| slider.format_value(v));
+                                        self.draw_slider_track(
+                                            track_x, ry, track_w, row_h, frac, palette.accent, opacity,
+                                        );
+                                        self.slider_rects.push(SliderHitRect {
+                                            x: track_x,
+                                            y: ry,
+                                            w: track_w,
+                                            h: row_h,
+                                            range: SliderRange::Setting(slider.range),
+                                            preview_cmd: slider.preview_cmd,
+                                            on_change: slider.on_change,
+                                        });
+                                    }
                                 }
 
-                                let vw = measure_text_width(&self.font_mono, value, 13.5);
+                                let label = fit_text_width(
+                                    &self.font_ui, &label_t, label_size, dec_x - label_x - 6.0,
+                                );
+                                self.draw_text(false, &label, label_x, label_y, label_size, text_color);
+                                let value = fit_text_width(
+                                    &self.font_mono, preview_text.as_deref().unwrap_or(value),
+                                    13.5, val_w - 4.0,
+                                );
+                                let vw = measure_text_width(&self.font_mono, &value, 13.5);
                                 self.draw_text(
                                     true,
-                                    value,
+                                    &value,
                                     val_x + ((val_w - vw) * 0.5).max(0.0),
-                                    ry + 15.0,
+                                    ry + (row_h - 13.5) * 0.5,
                                     13.5,
-                                    scale_alpha(palette.text, opacity),
+                                    text_color,
                                 );
 
-                                if let Some(inc_cmd) = it.get("inc_cmd").and_then(Value::as_str) {
-                                    let ht = self.hover_progress.get(inc_cmd).copied().unwrap_or(0.0);
+                                for (key, symbol, bx) in [("dec_cmd", "-", dec_x), ("inc_cmd", "+", inc_x)] {
+                                    let Some(cmd) = it.get(key).and_then(Value::as_str) else { continue };
+                                    let ht = self.hover_progress.get(cmd).copied().unwrap_or(0.0);
                                     self.draw_rounded_card(
-                                        inc_x,
+                                        bx,
                                         btn_y,
                                         btn_w,
                                         btn_h,
@@ -4223,16 +4425,21 @@ impl NativeSkinRenderer {
                                         scale_alpha(lerp_rgba(palette.border, palette.accent, ht), opacity),
                                         1.0 + 0.4 * ht,
                                     );
-                                    self.draw_text(false, "+", inc_x + 15.0, btn_y + 6.0, 18.0, scale_alpha(palette.text, opacity));
+                                    let sw = measure_text_width(&self.font_ui, symbol, 18.0);
+                                    self.draw_text(false, symbol, bx + (btn_w - sw) * 0.5, btn_y + 6.0, 18.0, text_color);
                                     self.hit_rects.push(HitRect {
-                                        x: inc_x,
+                                        x: bx,
                                         y: btn_y,
                                         w: btn_w,
                                         h: btn_h,
-                                        command: inc_cmd.to_string(),
+                                        command: cmd.to_string(),
                                     });
                                 }
-                            } else if !options.is_empty() && select_prefix.is_some() {
+                                continue;
+                            }
+
+                            self.draw_text(false, &label_t, label_x, label_y, label_size, text_color);
+                            if !options.is_empty() && select_prefix.is_some() {
                                 let cand_idx = self.settings_dropdown_candidates.len();
                                 self.settings_dropdown_candidates.push((
                                     label.to_string(),
@@ -4520,6 +4727,47 @@ impl NativeSkinRenderer {
                     scale_alpha(palette.text, opacity),
                 );
             }
+            SkinNode::Line { dir, color, thickness, glow, glow_radius, cap, .. } => {
+                if self.gpu_mode {
+                    let rgba = scale_alpha(resolve_color(color.as_deref().unwrap_or("accent"), palette), opacity);
+                    let (x1, y1, x2, y2) = match dir.as_deref() {
+                        Some("v") => (x + w * 0.5, y, x + w * 0.5, y + h),
+                        Some("down") => (x, y, x + w, y + h),
+                        Some("up") => (x, y + h, x + w, y),
+                        _ => (x, y + h * 0.5, x + w, y + h * 0.5),
+                    };
+                    let line = |rgba| UiDrawCmd::Line {
+                        x1, y1, x2, y2, width: *thickness, round: cap.as_deref() == Some("round"), rgba,
+                    };
+                    if let Some(g) = glow {
+                        let ink = scale_alpha(resolve_color(g, palette), opacity);
+                        if ink[3] > 0 {
+                            let reach = glow_radius.unwrap_or(thickness * 3.0);
+                            self.push_glow(line(ink), reach, y1.max(y2) + thickness * 0.5, max_bottom);
+                        }
+                    }
+                    self.draw_cmds.push(line(rgba));
+                }
+            }
+            SkinNode::Arc { start, sweep, color, thickness, glow, glow_radius, cap, .. } => {
+                if self.gpu_mode {
+                    let rgba = scale_alpha(resolve_color(color.as_deref().unwrap_or("accent"), palette), opacity);
+                    let arc = |rgba| UiDrawCmd::Arc {
+                        cx: x + w * 0.5, cy: y + h * 0.5,
+                        r: (w.min(h) * 0.5 - thickness * 0.5).max(1.0),
+                        thickness: *thickness, start_deg: *start, sweep_deg: *sweep,
+                        round: cap.as_deref() == Some("round"), rgba,
+                    };
+                    if let Some(g) = glow {
+                        let ink = scale_alpha(resolve_color(g, palette), opacity);
+                        if ink[3] > 0 {
+                            let reach = glow_radius.unwrap_or(thickness * 3.0);
+                            self.push_glow(arc(ink), reach, y + h * 0.5 + w.min(h) * 0.5, max_bottom);
+                        }
+                    }
+                    self.draw_cmds.push(arc(rgba));
+                }
+            }
             SkinNode::Divider {
                 orientation,
                 label,
@@ -4728,35 +4976,7 @@ impl NativeSkinRenderer {
                 let val_w = 42.0;
                 let track_x = x + label_w + 6.0;
                 let track_w = (w - label_w - val_w - 14.0).max(40.0);
-                let track_h = 8.0;
-                let track_y = y + (h - track_h) * 0.5;
-                self.draw_rounded_card(
-                    track_x,
-                    track_y,
-                    track_w,
-                    track_h,
-                    4.0,
-                    scale_alpha([148, 163, 184, 70], opacity),
-                    [0, 0, 0, 0],
-                    0.0,
-                );
-                self.draw_rounded_card(
-                    track_x,
-                    track_y,
-                    (track_w * frac).max(8.0),
-                    track_h,
-                    4.0,
-                    scale_alpha(col, opacity),
-                    [0, 0, 0, 0],
-                    0.0,
-                );
-                let knob_cx = track_x + track_w * frac;
-                self.draw_circle(
-                    knob_cx,
-                    y + h * 0.5,
-                    10.0,
-                    scale_alpha([255, 255, 255, 248], opacity),
-                );
+                self.draw_slider_track(track_x, y, track_w, h, frac, col, opacity);
                 self.draw_text(
                     true,
                     &val_txt,
@@ -4770,8 +4990,8 @@ impl NativeSkinRenderer {
                     y,
                     w: track_w + 16.0,
                     h,
-                    min: *min,
-                    max: *max,
+                    range: SliderRange::Continuous { min: *min, max: *max },
+                    preview_cmd: None,
                     on_change: on_change.clone(),
                 });
             }
@@ -4858,6 +5078,9 @@ impl NativeSkinRenderer {
                     command: open_cmd,
                 });
             }
+        }
+        if additive && !matches!(item.node, SkinNode::Row { .. } | SkinNode::Col { .. }) {
+            self.draw_cmds.push(UiDrawCmd::SetAdditive(false));
         }
     }
 
@@ -4951,6 +5174,8 @@ impl NativeSkinRenderer {
                         h: size,
                         opacity,
                         fit: ImageFit::Stretch,
+                    tint: None,
+                    radius: 0.0,
                     });
                 }
                 return;
@@ -4982,6 +5207,8 @@ impl NativeSkinRenderer {
                         h: size,
                         opacity,
                         fit: ImageFit::Stretch,
+                    tint: None,
+                    radius: 0.0,
                     });
                 }
                 return;
@@ -4999,6 +5226,8 @@ impl NativeSkinRenderer {
                     h: size,
                     opacity,
                     fit: ImageFit::Stretch,
+                    tint: None,
+                    radius: 0.0,
                 });
             }
             return;
@@ -5017,29 +5246,7 @@ impl NativeSkinRenderer {
     }
 
     fn resolve_palette(&self) -> Palette {
-        let style = &self.manifest.style;
-        let theme = self.manifest.themes.get(&self.active_theme);
-        let accent = theme
-            .map(|t| parse_hex_rgba(&t.accent, [34, 211, 238, 255]))
-            .unwrap_or([34, 211, 238, 255]);
-        let border = style
-            .border_color
-            .as_deref()
-            .map(|h| parse_hex_rgba(h, with_alpha(accent, 115)))
-            .unwrap_or_else(|| with_alpha(accent, 115));
-
-        Palette {
-            bg: parse_hex_rgba(&style.bg_color, [9, 14, 24, 220]),
-            surface: parse_hex_rgba(&style.surface_color, [15, 23, 42, 212]),
-            accent,
-            border,
-            button_bg: parse_hex_rgba(&style.button_bg, [15, 23, 42, 185]),
-            button_hover_bg: parse_hex_rgba(&style.button_hover_bg, with_alpha(accent, 48)),
-            text: parse_hex_rgba(&style.text_color, [236, 254, 255, 255]),
-            muted: parse_hex_rgba(&style.muted_color, [148, 163, 184, 255]),
-            success: parse_hex_rgba(&style.success_color, [52, 211, 153, 255]),
-            danger: parse_hex_rgba(&style.danger_color, [248, 113, 113, 255]),
-        }
+        Palette::new(&self.manifest.style, self.manifest.themes.get(&self.active_theme), &self.window_palette)
     }
 
     /// Draw a filled circle via GPU command list or CPU pixmap fallback.
@@ -5063,6 +5270,81 @@ impl NativeSkinRenderer {
     }
 
     /// Draw text via GPU DirectWrite command list or CPU ab_glyph fallback.
+    fn draw_slider_track(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        frac: f32,
+        color: [u8; 4],
+        opacity: f32,
+    ) {
+        let track_y = y + (h - 8.0) * 0.5;
+        self.draw_rounded_card(
+            x, track_y, w, 8.0, 4.0,
+            scale_alpha([148, 163, 184, 70], opacity), [0, 0, 0, 0], 0.0,
+        );
+        self.draw_rounded_card(
+            x, track_y, (w * frac).max(8.0), 8.0, 4.0,
+            scale_alpha(color, opacity), [0, 0, 0, 0], 0.0,
+        );
+        // A coloured rim keeps the white knob visible on light themes.
+        self.draw_circle(x + w * frac, y + h * 0.5, SLIDER_KNOB_RADIUS, scale_alpha(color, opacity));
+        self.draw_circle(
+            x + w * frac, y + h * 0.5, SLIDER_KNOB_RADIUS - 2.5,
+            scale_alpha([255, 255, 255, 248], opacity),
+        );
+    }
+
+    fn push_glow(&mut self, source: UiDrawCmd, radius: f32, source_bottom: f32, max_bottom: &mut f32) {
+        let radius = radius.min(96.0);
+        if radius > 0.0 {
+            // SteamVR crops the texture to the panel's animated content height.
+            *max_bottom = max_bottom.max(source_bottom + radius);
+            self.draw_cmds.push(UiDrawCmd::Glow { source: Box::new(source), radius });
+        }
+    }
+
+    fn shape_theme_text(&self, name: Option<&str>, text: &str, size: f32, style: impl Into<TextStyle>) -> Option<TextLayout> {
+        let style = style.into();
+        #[cfg(windows)]
+        if self.gpu_mode {
+            let custom = name.and_then(|n| self.theme_fonts.get(n));
+            if custom.is_some() || style.needs_layout() {
+                return fonts::layout(custom, name == Some("mono"), text, size, style).ok();
+            }
+        }
+        None
+    }
+
+    fn measure_theme_text(&self, name: Option<&str>, text: &str, size: f32, style: impl Into<TextStyle>) -> (f32, Option<TextLayout>) {
+        let style = style.into();
+        let spacing = style.spacing;
+        if let Some(layout) = self.shape_theme_text(name, text, size, style) {
+            return (layout.width, Some(layout));
+        }
+        let custom = name.and_then(|n| self.theme_fonts.get(n));
+        let mono = name == Some("mono");
+        let font = custom.map(|f| &f.metrics).unwrap_or(if mono { &self.font_mono } else { &self.font_ui });
+        let width = measure_text_width(font, text, size) + spacing * text.chars().count().saturating_sub(1) as f32;
+        (width.max(0.0), None)
+    }
+
+    fn draw_theme_text(&mut self, name: Option<&str>, text: &str, x: f32, y: f32, size: f32,
+        rgba: [u8; 4], spacing: f32, layout: Option<TextLayout>) {
+        let mono = name == Some("mono");
+        // Faces that sit high or low in their line are corrected per font.
+        let y = y + name.and_then(|n| self.theme_fonts.get(n)).map_or(0.0, |f| f.shift_y * size);
+        if self.gpu_mode {
+            self.draw_cmds.push(UiDrawCmd::Text { text: text.to_owned(), x, y, size, mono, layout, rgba });
+        } else {
+            let custom = name.and_then(|n| self.theme_fonts.get(n));
+            let font = custom.map(|f| &f.metrics).unwrap_or(if mono { &self.font_mono } else { &self.font_ui });
+            draw_text_on_pixmap(&mut self.pixmap, font, text, x, y, size, rgba, spacing, custom.is_some() || spacing != 0.0);
+        }
+    }
+
     fn draw_text(
         &mut self,
         mono: bool,
@@ -5072,19 +5354,7 @@ impl NativeSkinRenderer {
         px_size: f32,
         rgba: [u8; 4],
     ) {
-        if self.gpu_mode {
-            self.draw_cmds.push(UiDrawCmd::Text {
-                text: text.to_string(),
-                x: start_x,
-                y: top_y,
-                size: px_size,
-                mono,
-                rgba,
-            });
-            return;
-        }
-        let font = if mono { &self.font_mono } else { &self.font_ui };
-        draw_text_on_pixmap(&mut self.pixmap, font, text, start_x, top_y, px_size, rgba);
+        self.draw_theme_text(mono.then_some("mono"), text, start_x, top_y, px_size, rgba, 0.0, None);
     }
 
     /// Draw a multi-layered soft drop shadow behind floating cards/modals.
@@ -5230,7 +5500,14 @@ impl NativeSkinRenderer {
     }
 }
 
+struct MeasuredText {
+    expanded: String,
+    width: f32,
+    layout: Option<TextLayout>,
+}
+
 struct BuiltNode {
+    measured_text: Option<MeasuredText>,
     taffy_id: NodeId,
     node: SkinNode,
     children_indices: Vec<usize>,
@@ -5238,6 +5515,7 @@ struct BuiltNode {
 }
 
 struct Palette {
+    named: HashMap<String, [u8; 4]>,
     bg: [u8; 4],
     surface: [u8; 4],
     accent: [u8; 4],
@@ -5248,6 +5526,54 @@ struct Palette {
     muted: [u8; 4],
     success: [u8; 4],
     danger: [u8; 4],
+}
+
+impl Palette {
+    fn new(style: &super::SkinStyleConfig, theme: Option<&super::SkinThemePreset>,
+        window_palette: &HashMap<String, String>) -> Self {
+        let override_color = |key: &str, base| {
+            let preset = theme.and_then(|t| t.palette.get(key))
+                .map(|hex| palette_literal(hex, base)).unwrap_or(base);
+            window_palette.get(key).map(|hex| palette_literal(hex, preset)).unwrap_or(preset)
+        };
+        let accent = override_color("accent", theme
+            .map(|t| parse_hex_rgba(&t.accent, [34, 211, 238, 255]))
+            .unwrap_or([34, 211, 238, 255]));
+        let border = style.border_color.as_deref()
+            .map(|hex| parse_hex_rgba(hex, with_alpha(accent, 115)))
+            .unwrap_or_else(|| with_alpha(accent, 115));
+        let text = override_color("text", parse_hex_rgba(&style.text_color, [236, 254, 255, 255]));
+        let mut named = HashMap::new();
+        for (key, hex) in theme.into_iter().flat_map(|t| &t.palette).chain(window_palette) {
+            if !matches!(key.as_str(), "bg" | "surface" | "accent" | "border" | "button_bg"
+                | "button_hover_bg" | "text" | "muted" | "success" | "danger" | "none" | "transparent") {
+                named.insert(key.clone(), palette_literal(hex, text));
+            }
+        }
+        Palette {
+            named,
+            accent,
+            border: override_color("border", border),
+            bg: override_color("bg", parse_hex_rgba(&style.bg_color, [9, 14, 24, 220])),
+            surface: override_color("surface", parse_hex_rgba(&style.surface_color, [15, 23, 42, 212])),
+            button_bg: override_color("button_bg", parse_hex_rgba(&style.button_bg, [15, 23, 42, 185])),
+            button_hover_bg: override_color("button_hover_bg", parse_hex_rgba(&style.button_hover_bg, with_alpha(accent, 48))),
+            text,
+            muted: override_color("muted", parse_hex_rgba(&style.muted_color, [148, 163, 184, 255])),
+            success: override_color("success", parse_hex_rgba(&style.success_color, [52, 211, 153, 255])),
+            danger: override_color("danger", parse_hex_rgba(&style.danger_color, [248, 113, 113, 255])),
+        }
+    }
+}
+
+/// Keep the widget theme-change payload in sync with colours drawn on the face.
+pub(crate) fn preset_color_overrides(style: &super::SkinStyleConfig, preset: &super::SkinThemePreset)
+    -> serde_json::Map<String, Value> {
+    let palette = Palette::new(style, Some(preset), &HashMap::new());
+    preset.palette.keys().map(|name| {
+        let [r, g, b, a] = resolve_color(name, &palette);
+        (name.clone(), Value::String(format!("#{r:02x}{g:02x}{b:02x}{a:02x}")))
+    }).collect()
 }
 
 fn apply_box_props(s: &mut Style, p: &BoxProps) {
@@ -5356,8 +5682,32 @@ fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), mix(a[3], b[3])]
 }
 
+fn palette_literal(value: &str, fallback: [u8; 4]) -> [u8; 4] {
+    if let Some((hex, percent)) = value.rsplit_once('/') {
+        if let Ok(percent) = percent.trim().parse::<f32>() {
+            return scale_alpha(parse_hex_rgba(hex, fallback), percent / 100.0);
+        }
+    }
+    parse_hex_rgba(value, fallback)
+}
+
+/// A colour name or `#hex`, optionally followed by `/<percent>` for its opacity
+/// (`"accent/30"`, `"#ffffff/8"`).
 fn resolve_color(token: &str, palette: &Palette) -> [u8; 4] {
+    resolve_color_or(token, palette, palette.text)
+}
+
+fn resolve_color_or(token: &str, palette: &Palette, fallback: [u8; 4]) -> [u8; 4] {
+    if let Some((base, percent)) = token.rsplit_once('/') {
+        if let Ok(percent) = percent.trim().parse::<f32>() {
+            let c = resolve_color_or(base.trim(), palette, fallback);
+            let a = (c[3] as f32 * (percent / 100.0).clamp(0.0, 1.0)).round() as u8;
+            return [c[0], c[1], c[2], a];
+        }
+    }
     match token {
+        "button_bg" => palette.button_bg,
+        "button_hover_bg" => palette.button_hover_bg,
         "bg" => palette.bg,
         "surface" => palette.surface,
         "accent" => palette.accent,
@@ -5367,7 +5717,7 @@ fn resolve_color(token: &str, palette: &Palette) -> [u8; 4] {
         "success" => palette.success,
         "danger" => palette.danger,
         "none" | "transparent" => [0, 0, 0, 0],
-        hex => parse_hex_rgba(hex, palette.text),
+        key => palette.named.get(key).copied().unwrap_or_else(|| parse_hex_rgba(key, fallback)),
     }
 }
 
@@ -5393,6 +5743,21 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+fn fit_text_width(font: &FontVec, text: &str, size: f32, width: f32) -> String {
+    if measure_text_width(font, text, size) <= width {
+        return text.to_string();
+    }
+    let mut text = text.to_string();
+    while text.pop().is_some() {
+        text.push('…');
+        if measure_text_width(font, &text, size) <= width {
+            return text;
+        }
+        text.pop();
+    }
+    String::new()
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
@@ -5435,9 +5800,49 @@ fn jp_fallback_font() -> Option<&'static FontVec> {
         .as_ref()
 }
 
+/// Shadow and outline copies behind the text, as `(dx, dy, colour)`. Each argument is the effect's colour and its optional size.
+fn text_fx_layers(
+    size: f32,
+    shadow: Option<([u8; 4], Option<[f32; 2]>)>,
+    outline: Option<([u8; 4], Option<f32>)>,
+) -> Vec<(f32, f32, [u8; 4])> {
+    let mut layers = Vec::new();
+    let ring = |layers: &mut Vec<(f32, f32, [u8; 4])>, radius: f32, steps: usize, rgba: [u8; 4]| {
+        for i in 0..steps {
+            let angle = i as f32 / steps as f32 * std::f32::consts::TAU;
+            layers.push((angle.cos() * radius, angle.sin() * radius, rgba));
+        }
+    };
+    if let Some((rgba, offset)) = shadow {
+        let [dx, dy] = offset.unwrap_or([0.0, (size / 14.0).max(1.0)]);
+        if rgba[3] > 0 {
+            layers.push((dx, dy, rgba));
+        }
+    }
+    if let Some((rgba, width)) = outline {
+        let width = width.unwrap_or(1.5).clamp(0.5, 8.0);
+        if rgba[3] > 0 {
+            ring(&mut layers, width, if width > 2.5 { 16 } else { 8 }, rgba);
+        }
+    }
+    layers
+}
+
+/// The scale at which `font` has an em of `px_size` pixels. `PxScale` alone means the height
+/// from ascender to descender, which is about a third larger than the em for Segoe UI, while
+/// Direct2D sizes text by the em: measuring with the bare size made every string come out
+/// narrower than it is drawn.
+fn em_scale(font: &FontVec, px_size: f32) -> PxScale {
+    let em = font.units_per_em().unwrap_or(0.0);
+    if em <= 0.0 {
+        return PxScale::from(px_size);
+    }
+    PxScale::from(px_size * font.height_unscaled() / em)
+}
+
 fn measure_text_width(font: &FontVec, text: &str, px_size: f32) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(px_size));
-    let jp_scaled = jp_fallback_font().map(|f| f.as_scaled(PxScale::from(px_size)));
+    let scaled = font.as_scaled(em_scale(font, px_size));
+    let jp_scaled = jp_fallback_font().map(|f| f.as_scaled(em_scale(f, px_size)));
     let mut width = 0.0f32;
     let mut prev_glyph = None;
     for ch in text.chars() {
@@ -5467,13 +5872,15 @@ fn draw_text_on_pixmap(
     top_y: f32,
     px_size: f32,
     rgba: [u8; 4],
+    spacing: f32,
+    use_em_scale: bool,
 ) {
     if rgba[3] == 0 {
         return;
     }
-    let scaled = font.as_scaled(PxScale::from(px_size));
+    let scaled = font.as_scaled(em_scale(font, px_size));
     let jp_font = jp_fallback_font();
-    let jp_scaled = jp_font.map(|f| f.as_scaled(PxScale::from(px_size)));
+    let jp_scaled = jp_font.map(|f| f.as_scaled(em_scale(f, px_size)));
     let baseline_y = top_y + scaled.ascent();
     let mut pen_x = start_x;
     let mut prev_glyph = None;
@@ -5501,10 +5908,10 @@ fn draw_text_on_pixmap(
         };
 
         let glyph = glyph_id.with_scale_and_position(
-            PxScale::from(px_size),
+            if use_em_scale { em_scale(use_font, px_size) } else { PxScale::from(px_size) },
             ab_glyph::point(pen_x, baseline_y),
         );
-        pen_x += advance;
+        pen_x += advance + spacing;
 
         if let Some(outlined) = use_font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
@@ -5766,6 +6173,8 @@ fn node_box_props(node: &SkinNode) -> Option<&BoxProps> {
         | SkinNode::Surface { box_props, .. }
         | SkinNode::Badge { box_props, .. }
         | SkinNode::Divider { box_props, .. }
+        | SkinNode::Line { box_props, .. }
+        | SkinNode::Arc { box_props, .. }
         | SkinNode::Switch { box_props, .. }
         | SkinNode::Tabs { box_props, .. }
         | SkinNode::Slider { box_props, .. }
@@ -6119,6 +6528,87 @@ mod settings_panel_tests {
 
     fn has_cmd(renderer: &NativeSkinRenderer, cmd: &str) -> bool {
         renderer.hit_rects.iter().any(|r| r.command == cmd)
+    }
+
+    fn numeric_row(store: &WidgetStateStore) {
+        store.set("_registry", "settings", serde_json::json!([{
+            "section": "DISPLAY", "label": "Background Opacity", "value": "40%", "control": "step",
+            "dec_cmd": "sys:wrist_nudge:opacity:-0.1", "inc_cmd": "sys:wrist_nudge:opacity:0.1",
+            "slider": {
+                "min": 0.0, "max": 100.0, "step": 10.0, "current": 40.0,
+                "value_format": "{value}%", "on_change": "sys:set_wrist_opacity_percent:{value}",
+                "preview_cmd": "sys:preview_wrist_opacity_percent:{value}"
+            }
+        }]));
+    }
+
+    #[test]
+    fn numeric_row_uses_a_slider_between_the_buttons_when_it_fits() {
+        for (tab_position, width, fits) in [("bottom", 520, true), ("left", 520, true), ("top", 260, false)] {
+            let (mut renderer, store) = settings_panel_fixture(tab_position, width, 420);
+            numeric_row(&store);
+            renderer.render_gpu_commands(&store);
+            let dec = renderer.hit_rects.iter().find(|r| r.command == "sys:wrist_nudge:opacity:-0.1").unwrap();
+            let inc = renderer.hit_rects.iter().find(|r| r.command == "sys:wrist_nudge:opacity:0.1").unwrap();
+            let text_bounds = |matches: fn(&str) -> bool| {
+                renderer.draw_cmds.iter().find_map(|cmd| match cmd {
+                    UiDrawCmd::Text { text, x, size, mono, .. } if matches(text) => {
+                        let font = if *mono { &renderer.font_mono } else { &renderer.font_ui };
+                        Some((*x, x + measure_text_width(font, text, *size)))
+                    }
+                    _ => None,
+                }).unwrap()
+            };
+            let (_, label_end) = text_bounds(|text| text.starts_with("Backg"));
+            let (value_x, value_end) = text_bounds(|text| text == "40%");
+            assert!(label_end < dec.x && value_end < inc.x, "{tab_position} {width}");
+            assert!(dec.x + dec.w < value_x);
+            assert_eq!(renderer.slider_rects.len(), usize::from(fits));
+            if fits {
+                let slider = &renderer.slider_rects[0];
+                let SliderRange::Setting(range) = slider.range else { panic!("expected settings slider") };
+                assert_eq!((range.min, range.max, range.step), (0.0, 100.0, 10.0));
+                assert!(dec.x + dec.w < slider.x - SLIDER_KNOB_RADIUS);
+                assert!(slider.x + slider.w + SLIDER_KNOB_RADIUS < value_x);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_slider_previews_snapped_drags_and_dispatches_once_on_release() {
+        let (mut renderer, store) = settings_panel_fixture("bottom", 520, 420);
+        numeric_row(&store);
+        renderer.render_gpu_commands(&store);
+        let slider = renderer.slider_rects[0].clone();
+        let y = slider.y + slider.h * 0.5;
+        let down = |x| VrPointerEvent::ButtonDown { x, y, button: 1 };
+        let up = |x| VrPointerEvent::ButtonUp { x, y, button: 1 };
+        let move_to = |x| VrPointerEvent::Move { hand: 0, x, y };
+        let x = slider.x + slider.w * 0.66;
+
+        assert!(renderer.handle_pointer(down(slider.x + 4.0)).is_none());
+        // Each new value is shown at once through the preview command, and only once.
+        assert!(matches!(
+            renderer.handle_pointer(move_to(x)),
+            Some(SkinUiCommand::SystemCommand(cmd)) if cmd == "preview_wrist_opacity_percent:70"
+        ));
+        assert!(renderer.handle_pointer(move_to(x + 1.0)).is_none());
+        let (_, _, cmds, _) = renderer.render_gpu_commands(&store);
+        assert!(cmds.iter().any(|cmd| matches!(cmd, UiDrawCmd::Text { text, .. } if text == "70%")));
+        assert!(matches!(
+            renderer.handle_pointer(up(x)),
+            Some(SkinUiCommand::SystemCommand(cmd)) if cmd == "set_wrist_opacity_percent:70"
+        ));
+        assert!(renderer.handle_pointer(up(x)).is_none());
+
+        for (release_x, expected) in [(x, 70), (slider.x - 100.0, 0), (slider.x + slider.w + 100.0, 100)] {
+            assert!(renderer.handle_pointer(down(x)).is_none());
+            assert!(matches!(
+                renderer.handle_pointer(up(release_x)),
+                Some(SkinUiCommand::SystemCommand(cmd))
+                    if cmd == format!("set_wrist_opacity_percent:{expected}")
+            ));
+        }
     }
 
     /// The tabs are the same five whatever is installed: an app's settings do not add one.
@@ -6496,5 +6986,475 @@ mod slideshow_tests {
         let (mut r, store) = renderer_for(&dir, 60.0);
         assert!(drawn(&mut r, &store).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod grid_swipe_tests {
+    use super::*;
+    use crate::vr::overlay::VrPointerEvent;
+
+    #[test]
+    fn swiping_inside_a_paged_app_grid_turns_its_page() {
+        let manifest: SkinManifest = serde_json::from_str(
+            r##"{
+              "schema_version": 3, "id": "gs", "name": "Gs", "version": "1.0.0",
+              "canvas": { "width": 400, "height": 300 },
+              "colors": { "sky": { "label": "Sky", "accent": "#38bdf8" } },
+              "root": { "type": "col", "w": 400, "h": 300, "children": [
+                { "type": "widget_grid", "w": 400, "h": 200, "columns": 2, "rows": 1 }
+              ] },
+              "states": {}
+            }"##,
+        )
+        .expect("manifest");
+        let mut r = NativeSkinRenderer::new(manifest, &SkinConfig::default()).expect("renderer");
+        let store = WidgetStateStore::new();
+        let apps: Vec<Value> = (0..5)
+            .map(|i| {
+                serde_json::json!({
+                    "widget_id": format!("app{i}"), "widget_name": format!("App {i}"),
+                    "action_name": "open", "label": format!("App {i}"),
+                    "on_click": format!("noop:{i}"), "favorite": false
+                })
+            })
+            .collect();
+        store.set("_registry", "widget_actions", Value::Array(apps));
+        r.render_gpu_commands(&store);
+        assert_eq!(r.paged_grids.len(), 1, "five apps, two per page");
+        assert_eq!(r.paged_grid_at(200.0, 100.0), Some((0, 3)));
+
+        let swipe = |r: &mut NativeSkinRenderer, from: f32, to: f32| {
+            r.handle_pointer(VrPointerEvent::ButtonDown { x: from, y: 100.0, button: 0 });
+            r.handle_pointer(VrPointerEvent::Move { hand: 0, x: to, y: 102.0 });
+            r.handle_pointer(VrPointerEvent::ButtonUp { x: to, y: 102.0, button: 0 });
+            r.render_gpu_commands(&store);
+        };
+        swipe(&mut r, 300.0, 120.0);
+        assert_eq!(r.grid_page, 1, "swipe left goes to the next page");
+        swipe(&mut r, 120.0, 300.0);
+        swipe(&mut r, 120.0, 300.0);
+        assert_eq!(r.grid_page, 2, "swipe right from the first page wraps to the last");
+
+        // Outside the grid nothing turns.
+        r.handle_pointer(VrPointerEvent::ButtonDown { x: 300.0, y: 260.0, button: 0 });
+        r.handle_pointer(VrPointerEvent::Move { hand: 0, x: 120.0, y: 262.0 });
+        r.handle_pointer(VrPointerEvent::ButtonUp { x: 120.0, y: 262.0, button: 0 });
+        assert_eq!(r.grid_page, 2);
+    }
+}
+
+#[cfg(test)]
+mod design_feature_tests {
+    use super::*;
+
+    fn render(root_children: &str) -> Vec<UiDrawCmd> {
+        let manifest: SkinManifest = serde_json::from_str(&format!(
+            r##"{{
+              "schema_version": 3, "id": "df", "name": "Df", "version": "1.0.0",
+              "canvas": {{ "width": 400, "height": 300 }},
+              "colors": {{ "sky": {{ "label": "Sky", "accent": "#102030" }} }},
+              "root": {{ "type": "col", "w": 400, "h": 300, "children": [ {root_children} ] }},
+              "states": {{}}
+            }}"##
+        ))
+        .expect("manifest");
+        let mut r = NativeSkinRenderer::new(manifest, &SkinConfig::default()).expect("renderer");
+        r.render_gpu_commands(&WidgetStateStore::new()).2.to_vec()
+    }
+
+    fn texts(cmds: &[UiDrawCmd], wanted: &str) -> Vec<(f32, f32, [u8; 4])> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                UiDrawCmd::Text { text, x, y, rgba, .. } if text == wanted => Some((*x, *y, *rgba)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_fallback_draws_tracked_text_with_gpu_effects_requested() {
+        let manifest: SkinManifest = serde_json::from_value(serde_json::json!({
+            "schema_version":3,"id":"cpu","name":"CPU","version":"1",
+            "canvas":{"width":240,"height":128},"root":{"type":"col","children":[
+                {"type":"text","x":8,"y":8,"text":"INK","size":28,"letter_spacing":4,"glow":"accent","blend":"add"},
+                {"type":"arc","x":8,"y":80,"w":40,"h":40,"cap":"round","glow":"accent"}
+            ]}
+        })).unwrap();
+        let mut renderer = NativeSkinRenderer::new(manifest, &SkinConfig::default()).unwrap();
+        let (w, _, pixels, _) = renderer.render(&WidgetStateStore::new());
+        assert!(pixels[..(48*w*4) as usize].chunks_exact(4).any(|p| p[3] > 200));
+        assert!(pixels[(80*w*4) as usize..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn embed_options_control_only_the_outer_card() {
+        for populated in [false, true] {
+            for (option, alpha) in [(serde_json::json!({}), Some(200)),
+                (serde_json::json!({"card":false}), None), (serde_json::json!({"solid":false}), Some(50))] {
+                let mut embed = serde_json::json!({"type":"widget_embed","empty_text":"content","w":120,"h":60});
+                embed.as_object_mut().unwrap().extend(option.as_object().unwrap().clone());
+                let manifest = serde_json::from_value(serde_json::json!({
+                    "schema_version":3,"id":"embed","name":"Embed","version":"1",
+                    "style":{"surface_color":"#123456c8"},"root":embed
+                })).unwrap();
+                let mut r = NativeSkinRenderer::new(manifest, &SkinConfig::default()).unwrap();
+                if populated {
+                    let node = serde_json::from_value(serde_json::json!({"type":"col","card":"surface","solid":true,
+                        "children":[{"type":"text","text":"content"}]})).unwrap();
+                    r.set_widget_embeds(HashMap::from([(("app".into(),"default".into()),node)]));
+                }
+                r.set_backdrop_opacity(0.25);
+                let cmds = r.render_gpu_commands(&WidgetStateStore::new()).2;
+                assert_eq!(cmds.iter().find_map(|c| match c {
+                    UiDrawCmd::RoundedCard { fill_rgba, .. } => Some(fill_rgba[3]), _ => None
+                }), alpha);
+                assert!(texts(cmds, "content")[0].2[3] > 200);
+            }
+        }
+    }
+
+    #[test]
+    fn switched_presets_resolve_named_ink_and_inherited_window_colors() {
+        let manifest: SkinManifest = serde_json::from_value(serde_json::json!({
+            "schema_version":3,"id":"presets","name":"Presets","version":"1",
+            "root":{"type":"col"},"windows":{"tools":{"root":{"type":"col"},"palette":{"text":"#ffffff"}}},
+            "colors":{"a":{"label":"A","palette":{"ink_edge":"#ff8000","text":"#112233"}},
+                "b":{"label":"B","palette":{"ink_edge":"#0080ff80","accent":"#445566","button_hover_bg":"#334455"}}}
+        })).unwrap();
+        let snapshot = crate::build_theme_snapshot(&manifest, "b");
+        assert_eq!(snapshot["colors"]["accent"], "#445566ff");
+        assert_eq!(snapshot["colors"]["ink_edge"], "#0080ff80");
+        let mut win = NativeSkinRenderer::for_floating_window(&manifest, &manifest.windows["tools"], "a").unwrap();
+        assert_eq!(resolve_color("ink_edge/50", &win.resolve_palette()), [255, 128, 0, 128]);
+        assert_eq!(win.resolve_palette().text, [255; 4]);
+        win.set_theme("b");
+        let p = win.resolve_palette();
+        assert_eq!(resolve_color("ink_edge/50", &p), [0, 128, 255, 64]);
+        assert_eq!(p.accent, [0x44, 0x55, 0x66, 255]);
+        assert_eq!(p.button_hover_bg, [0x33, 0x44, 0x55, 255]);
+        assert_eq!(resolve_color("missing", &p), p.text);
+    }
+
+    #[test]
+    fn window_palette_is_local_and_inherits_missing_tokens() {
+        let manifest: SkinManifest = serde_json::from_value(serde_json::json!({
+            "schema_version":3,"id":"palette","name":"Palette","version":"1",
+            "root":{"type":"col"},"style":{"text_color":"#ffffff","muted_color":"#987654"},
+            "windows":{"tools":{"root":{"type":"col"},
+                "palette":{"text":"#123456","accent":"#ffeedd","button_bg":"#fedcba80"}}}
+        })).unwrap();
+        let face = NativeSkinRenderer::new(manifest.clone(), &SkinConfig::default()).unwrap();
+        let win = NativeSkinRenderer::for_floating_window(&manifest, &manifest.windows["tools"], "cyan").unwrap();
+        let p = win.resolve_palette();
+        assert_eq!(p.text, [0x12, 0x34, 0x56, 255]);
+        assert_eq!(p.border, [255, 0xee, 0xdd, 115]);
+        assert_eq!(p.button_bg, [0xfe, 0xdc, 0xba, 128]);
+        assert_eq!(p.muted, face.resolve_palette().muted);
+        assert_eq!(face.resolve_palette().text, [255; 4]);
+    }
+
+    #[test]
+    fn private_face_and_signed_tracking_match_drawn_layout() {
+        let dir = std::env::temp_dir().join(format!("wristrig-font-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        let font_file = dir.join("fonts/display.ttf");
+        std::fs::copy(Path::new(&std::env::var_os("WINDIR").unwrap()).join("Fonts/georgia.ttf"), &font_file).unwrap();
+        std::fs::write(dir.join("bad.ttf"), b"invalid").unwrap();
+        let manifest = serde_json::from_value(serde_json::json!({
+            "schema_version":3,"id":"font","name":"Font","version":"1",
+            "fonts":{"display":"fonts/display.ttf","absent":"missing.ttf","invalid":"bad.ttf",
+                "escape":"fonts/../fonts/display.ttf","absolute":font_file},
+            "root":{"type":"col","children":[
+                {"type":"text","text":"0000","font":"display","letter_spacing":-2,"size":40,"w":200,"align":"right"},
+                {"type":"button","label":"GO","sublabel":"detail","badge":"tag","font":"display","on_click":"go"}
+            ]}
+        })).unwrap();
+        let mut renderer = NativeSkinRenderer::new(manifest, &SkinConfig::default()).unwrap();
+        renderer.set_theme_dir(dir.clone());
+        assert_eq!(renderer.theme_fonts.len(), 1);
+        let cpu = renderer.measure_theme_text(Some("display"), "0000", 40.0, 0.0).0;
+        renderer.gpu_mode = true;
+        let width = |spacing| renderer.measure_theme_text(Some("display"), "0000", 40.0, spacing).0;
+        let plain = width(0.0);
+        assert!((plain - cpu).abs() < 0.1);
+        assert!((width(4.0) - plain - 12.0).abs() < 0.1);
+        assert!((width(-2.0) - plain + 6.0).abs() < 0.1);
+        let (_, _, cmds, _) = renderer.render_gpu_commands(&WidgetStateStore::new());
+        assert!(cmds.iter().any(|c| matches!(c, UiDrawCmd::Text { text, layout: Some(l), x, .. }
+            if text == "0000" && (*x + l.width - 200.0).abs() < 0.1)));
+        assert!(cmds.iter().any(|c| matches!(c, UiDrawCmd::Text { text, layout: Some(_), .. } if text == "GO")));
+        for label in ["tag", "detail"] {
+            assert!(cmds.iter().any(|c| matches!(c, UiDrawCmd::Text { text, layout: Some(_), .. } if text == label)));
+        }
+        let mut reload = renderer.manifest().clone();
+        reload.fonts.clear();
+        renderer.reload_manifest(reload, dir.clone());
+        assert!(renderer.theme_fonts.is_empty());
+        drop(renderer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn additive_card_ends_before_its_children() {
+        let cmds = render(r#"{"type":"row","card":"surface","blend":"add","children":[
+            {"type":"text","text":"normal"},{"type":"line","blend":"add"}]}"#);
+        let states: Vec<_> = cmds.iter().filter_map(|c| match c {
+            UiDrawCmd::SetAdditive(v) => Some(*v), _ => None,
+        }).collect();
+        assert_eq!(states, [true, false, true, false]);
+        let child = cmds.iter().position(|c| matches!(c, UiDrawCmd::Text { text, .. } if text == "normal")).unwrap();
+        assert!(matches!(cmds[child - 1], UiDrawCmd::SetAdditive(false)));
+    }
+
+    #[test]
+    fn text_is_measured_at_the_size_direct2d_draws_it() {
+        // Segoe UI digits are 1104 of 2048 units wide: "00" at 100 px is about 107.8 px.
+        let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") else { return };
+        let font = FontVec::try_from_vec(bytes).unwrap();
+        let w = measure_text_width(&font, "00", 100.0);
+        assert!((w - 107.8).abs() < 1.5, "measured {w}");
+    }
+
+    #[test]
+    fn colours_take_an_opacity_after_a_slash() {
+        let cmds = render(r##"{ "type": "text", "text": "A", "color": "accent/50" },
+                              { "type": "text", "text": "B", "color": "#ffffff/10" },
+                              { "type": "text", "text": "C", "color": "accent" }"##);
+        assert_eq!(texts(&cmds, "A")[0].2, [0x10, 0x20, 0x30, 128]);
+        assert_eq!(texts(&cmds, "B")[0].2, [255, 255, 255, 26]);
+        assert_eq!(texts(&cmds, "C")[0].2, [0x10, 0x20, 0x30, 255]);
+    }
+
+    #[test]
+    fn outline_glow_and_shadow_are_drawn_behind_the_letters() {
+        let plain = render(r##"{ "type": "text", "text": "T", "size": 30 }"##);
+        assert_eq!(texts(&plain, "T").len(), 1);
+
+        let cmds = render(
+            r##"{ "type": "text", "text": "T", "size": 30, "color": "#ffffff",
+                  "outline": "#000000", "outline_width": 2, "glow": "accent", "shadow": "#000000/50", "shadow_offset": [3, 4] }"##,
+        );
+        let drawn = texts(&cmds, "T");
+        let (x, y, top) = *drawn.last().unwrap();
+        assert_eq!(top, [255, 255, 255, 255], "the letters themselves come last");
+        assert_eq!(drawn.len(), 1 + 8 + 1, "shadow, outline ring, text");
+        assert!(drawn.iter().any(|(sx, sy, c)| (sx - x - 3.0).abs() < 0.01 && (sy - y - 4.0).abs() < 0.01 && c[3] == 128));
+        let outline: Vec<_> = drawn.iter().filter(|(_, _, c)| *c == [0, 0, 0, 255]).collect();
+        assert_eq!(outline.len(), 8);
+        assert!(outline.iter().all(|(ox, oy, _)| ((ox - x).hypot(oy - y) - 2.0).abs() < 0.01));
+        assert!(matches!(&cmds[0], UiDrawCmd::Glow { source, radius } if *radius == 10.0 && matches!(**source, UiDrawCmd::Text { rgba: [0x10, 0x20, 0x30, 255], .. })));
+    }
+
+    #[test]
+    fn lines_and_arcs_are_drawn_with_an_optional_glow() {
+        let cmds = render(
+            r##"{ "type": "line", "w": 200, "h": 10, "color": "#ff0000", "thickness": 2 },
+                { "type": "line", "w": 100, "h": 50, "dir": "down", "glow": "accent" },
+                { "type": "arc", "w": 100, "h": 100, "start": 90, "sweep": 180, "thickness": 4, "color": "#00ff00" }"##,
+        );
+        let lines: Vec<_> = cmds.iter().filter_map(|c| match c {
+            UiDrawCmd::Line { x1, y1, x2, y2, width, rgba, .. } => Some((*x1, *y1, *x2, *y2, *width, *rgba)),
+            _ => None,
+        }).collect();
+        assert_eq!(lines.len(), 2, "one core per line");
+        assert_eq!((lines[0].1, lines[0].3), (lines[0].1, lines[0].1), "horizontal");
+        assert_eq!(lines[0].2 - lines[0].0, 200.0);
+        assert_eq!(lines[0].5, [255, 0, 0, 255]);
+        assert!(cmds.iter().any(|c| matches!(c, UiDrawCmd::Glow { source, .. } if matches!(**source, UiDrawCmd::Line { .. }))));
+        assert!(lines[1].3 > lines[1].1 && lines[1].2 > lines[1].0);
+
+        let arcs: Vec<_> = cmds.iter().filter_map(|c| match c {
+            UiDrawCmd::Arc { r, start_deg, sweep_deg, rgba, .. } => Some((*r, *start_deg, *sweep_deg, *rgba)),
+            _ => None,
+        }).collect();
+        assert_eq!(arcs, vec![(48.0, 90.0, 180.0, [0, 255, 0, 255])]);
+
+
+    }
+
+    #[test]
+    fn buttons_can_centre_and_colour_their_label() {
+        let cmds = render(
+            r##"{ "type": "button", "w": 300, "h": 60, "label": "GO", "on_click": "noop" },
+                { "type": "button", "w": 300, "h": 60, "label": "OK", "text_align": "center", "text_color": "#ff00ff", "on_click": "noop" }"##,
+        );
+        let go = texts(&cmds, "GO")[0];
+        let ok = texts(&cmds, "OK")[0];
+        assert!(go.0 < 40.0, "plain rectangular buttons keep their label on the left: {go:?}");
+        assert!(ok.0 > 120.0 && ok.0 < 160.0, "centred: {ok:?}");
+        assert_eq!(ok.2, [255, 0, 255, 255]);
+    }
+
+    #[test]
+    fn pictures_carry_their_tint_and_corner_radius() {
+        let dir = std::env::temp_dir().join(format!("wristrig-tint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])).save(dir.join("p.png")).unwrap();
+        let manifest: SkinManifest = serde_json::from_str(
+            r##"{
+              "schema_version": 3, "id": "ti", "name": "Ti", "version": "1.0.0",
+              "canvas": { "width": 200, "height": 200 },
+              "colors": { "sky": { "label": "Sky", "accent": "#102030" } },
+              "root": { "type": "col", "w": 200, "h": 200, "children": [
+                { "type": "image", "w": 50, "h": 50, "src": "p.png", "tint": "accent/50", "radius": 25 }
+              ] },
+              "states": {}
+            }"##,
+        )
+        .unwrap();
+        let mut r = NativeSkinRenderer::new(manifest, &SkinConfig::default()).unwrap();
+        r.set_theme_dir(dir.clone());
+        let cmds = r.render_gpu_commands(&WidgetStateStore::new()).2.to_vec();
+        let found = cmds.iter().any(|c| matches!(c, UiDrawCmd::Image { tint: Some([0x10, 0x20, 0x30, 128]), radius, .. } if *radius == 25.0));
+        assert!(found, "{cmds:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[path = "feature_sheet.rs"]
+mod feature_sheet;
+
+/// The app that types into other apps' fields.
+pub const TEXT_INPUT_APP: &str = "keyboard";
+
+/// `text_input:<app>:<target>[:<value_key>]`: ask the keyboard app to type into a field of
+/// another app. `value_key` (e.g. `desktop.pwa_url`) names the text the field holds now.
+fn text_input_command(rest: &str) -> Option<SkinUiCommand> {
+    let mut parts = rest.splitn(3, ':');
+    let (widget, target) = (parts.next()?, parts.next()?);
+    if widget.is_empty() || target.is_empty() {
+        return None;
+    }
+    Some(SkinUiCommand::WidgetEvent {
+        widget_id: TEXT_INPUT_APP.to_string(),
+        event: "text_target".to_string(),
+        target: format!("{widget}:{target}"),
+        value: Some(serde_json::json!({
+            "widget": widget,
+            "target": target,
+            "value_key": parts.next().unwrap_or(""),
+        })),
+    })
+}
+
+#[cfg(test)]
+mod text_input_tests {
+    use super::*;
+
+    #[test]
+    fn a_field_press_becomes_a_request_to_the_keyboard_app() {
+        let Some(SkinUiCommand::WidgetEvent { widget_id, event, target, value }) =
+            text_input_command("desktop:pwa_url:desktop.pwa_url")
+        else {
+            panic!("expected a widget event")
+        };
+        assert_eq!((widget_id.as_str(), event.as_str(), target.as_str()), ("keyboard", "text_target", "desktop:pwa_url"));
+        let value = value.unwrap();
+        assert_eq!(value["widget"], "desktop");
+        assert_eq!(value["target"], "pwa_url");
+        assert_eq!(value["value_key"], "desktop.pwa_url");
+
+        assert!(text_input_command("desktop:pwa_url").is_some(), "the current text is optional");
+        assert!(text_input_command("desktop").is_none());
+        assert!(text_input_command(":x").is_none());
+    }
+}
+
+impl From<f32> for TextStyle {
+    fn from(spacing: f32) -> Self {
+        Self { spacing, ..Self::default() }
+    }
+}
+
+/// `"upper"` / `"lower"` change the case of a text; anything else leaves it alone.
+fn apply_case(text: String, case: Option<&str>) -> String {
+    match case {
+        Some("upper") => text.to_uppercase(),
+        Some("lower") => text.to_lowercase(),
+        _ => text,
+    }
+}
+
+#[cfg(test)]
+mod typography_tests {
+    use super::*;
+
+    #[test]
+    fn fonts_are_declared_as_a_file_or_with_adjustments() {
+        let fonts: HashMap<String, crate::skin::FontSpec> = serde_json::from_str(
+            r#"{ "a": "fonts/A.ttf", "b": { "file": "fonts/B.ttf", "weight": 700, "shift_y": -0.08 }, "c": { "file": "fonts/C.ttf" } }"#,
+        )
+        .unwrap();
+        assert_eq!((fonts["a"].file(), fonts["a"].weight(), fonts["a"].shift_y()), ("fonts/A.ttf", None, 0.0));
+        assert_eq!((fonts["b"].file(), fonts["b"].weight(), fonts["b"].shift_y()), ("fonts/B.ttf", Some(700), -0.08));
+        assert_eq!((fonts["c"].weight(), fonts["c"].shift_y()), (None, 0.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shifted_font_moves_its_glow_with_its_letters() {
+        let Some(windir) = std::env::var_os("WINDIR") else { return };
+        let dir = std::env::temp_dir().join(format!("wristrig-shift-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        if std::fs::copy(std::path::Path::new(&windir).join("Fonts/georgia.ttf"), dir.join("fonts/d.ttf")).is_err() {
+            return;
+        }
+        let manifest: SkinManifest = serde_json::from_str(
+            r##"{ "schema_version": 3, "id": "sh", "name": "Sh", "version": "1.0.0",
+                 "canvas": { "width": 400, "height": 200 }, "colors": { "a": { "label": "A", "accent": "#ffffff" } },
+                 "fonts": { "d": { "file": "fonts/d.ttf", "shift_y": 0.5 } },
+                 "root": { "type": "col", "children": [
+                   { "type": "text", "text": "Lit", "size": 40, "font": "d", "glow": "accent" }
+                 ] }, "states": {} }"##,
+        )
+        .unwrap();
+        let mut r = NativeSkinRenderer::new(manifest, &SkinConfig::default()).unwrap();
+        r.set_theme_dir(dir.clone());
+        let cmds = r.render_gpu_commands(&WidgetStateStore::new()).2.to_vec();
+        let letters = cmds.iter().find_map(|c| match c { UiDrawCmd::Text { y, .. } => Some(*y), _ => None }).unwrap();
+        let light = cmds.iter().find_map(|c| match c {
+            UiDrawCmd::Glow { source, .. } => match source.as_ref() { UiDrawCmd::Text { y, .. } => Some(*y), _ => None },
+            _ => None,
+        }).unwrap();
+        assert_eq!(letters, light);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_changes_the_filled_in_text() {
+        assert_eq!(apply_case("Wed Dec 09".into(), Some("upper")), "WED DEC 09");
+        assert_eq!(apply_case("Wed Dec 09".into(), Some("lower")), "wed dec 09");
+        assert_eq!(apply_case("Wed".into(), Some("title")), "Wed");
+        assert_eq!(apply_case("Wed".into(), None), "Wed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn weight_and_italic_reach_the_built_in_fonts() {
+        let manifest: SkinManifest = serde_json::from_str(
+            r##"{ "schema_version": 3, "id": "ty", "name": "Ty", "version": "1.0.0",
+                 "canvas": { "width": 600, "height": 200 }, "colors": { "a": { "label": "A", "accent": "#ffffff" } },
+                 "root": { "type": "col", "children": [
+                   { "type": "text", "text": "wide {x.none}", "size": 40, "case": "upper" },
+                   { "type": "text", "text": "Weight", "size": 40, "weight": 300 },
+                   { "type": "text", "text": "Weight", "size": 40, "weight": 900 },
+                   { "type": "text", "text": "Weight", "size": 40, "italic": true }
+                 ] }, "states": {} }"##,
+        )
+        .unwrap();
+        let mut r = NativeSkinRenderer::new(manifest, &SkinConfig::default()).unwrap();
+        let cmds = r.render_gpu_commands(&WidgetStateStore::new()).2.to_vec();
+        let texts: Vec<(String, Option<f32>)> = cmds.iter().filter_map(|c| match c {
+            UiDrawCmd::Text { text, layout, .. } => Some((text.clone(), layout.as_ref().map(|l| l.width))),
+            _ => None,
+        }).collect();
+        assert!(texts[0].0.starts_with("WIDE"), "{texts:?}");
+        assert!(texts[0].1.is_none(), "plain text keeps the fast path");
+        let (light, black, italic) = (texts[1].1.unwrap(), texts[2].1.unwrap(), texts[3].1.unwrap());
+        assert!(black > light + 4.0, "900 is set wider than 300: {light} vs {black}");
+        assert!(italic > 0.0);
     }
 }

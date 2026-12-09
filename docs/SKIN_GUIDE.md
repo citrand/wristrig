@@ -84,14 +84,45 @@ Activate your theme in `wristrig.json` (`"active": "my-theme"`) or select it dir
 }
 ```
 
+### Size Standard
+
+People switch themes freely and set the panel anywhere from 8 cm to 30 cm wide on the wrist. A theme is judged **at the smallest size**: its text must still be readable and its buttons still easy to press. Because the panel width is the user's setting, what matters is how large things are **relative to the canvas width**:
+
+| | Minimum | On a 600 px wide canvas | At 8 cm |
+|---|---|---|---|
+| Smallest text (`size`, button `font_size`) | 2.5% of the canvas width | 15 px | 2 mm |
+| Text people must read to use the panel (time, button labels) | 3% | 18 px | 2.4 mm |
+| Button height and width | 10% | 60 px | 8 mm |
+| Gap between two buttons | 1.5% | 9 px | 1.2 mm |
+
+Decorative text that carries no information may be smaller. A wide canvas does not give more room: a 760 px canvas shown 8 cm wide needs 19 px text for the same result, so put what does not fit into a floating window (`windows`) instead of shrinking it. Floating windows are sized in metres of their own (`width_meters`), so inside them keep to the sizes the bundled themes use: 18 px text and 48 px buttons on a 780 px canvas at 0.5 m.
+
 ### Background Opacity (user setting)
 The user's **Background Opacity** setting (Settings → Display) thins the panel *background* only:
 - The `card` fill, border and shadow of every `row` / `col` follow it. Add `"solid": true` to a card that must stay as drawn.
+- An embed can hide its outer card with `{"type":"widget_embed","widget_id":"clock","card":false}` or follow Background Opacity with `"solid":false`. These affect the empty placeholder or the embedded app's root row/col card. Omitting both preserves the app's card style and the solid empty placeholder. Inner cards keep their own settings.
 - An `image` follows it only when it has `"backdrop": true` (a wallpaper under the content). Other pictures are content and stay solid.
 - Text, icons, rings, buttons and everything else are never thinned by the setting. To make a button or tile see-through, give it a translucent colour in the theme (`#RRGGBBAA`).
 - The setting multiplies the theme's own alpha, so a glass theme stays glass and gets lighter from there. `0%` removes the background entirely.
 
+### Colours, Light and Lettering
+
+- `"blend": "add"` on text, lines, arcs, images and row/col cards adds premultiplied RGB **and alpha**, saturating each at 1. A single light on clear pixels keeps its own opacity. Overlaps brighten inside the panel texture. A card's children choose their own blend. Example: `{"type":"line","color":"accent/40","blend":"add"}`. CPU fallback uses normal compositing.
+- **Colour presets**: `"colors":{"ice":{"label":"Ice","accent":"#56cdff","palette":{"text":"#e4f9ff","ink_edge":"#089abe"}}}`. Next colour switches all entries. Palette keys are `bg`, `surface`, `accent`, `border`, `button_bg`, `button_hover_bg`, `text`, `muted`, `success`, `danger`, or a custom name. Values are hex colours with optional opacity. Use a name like `"color":"ink_edge/60"`. Window palette entries take precedence over preset entries, which take precedence over style defaults. Unknown names use the text colour.
+- **Opacity on any colour**: add `/<percent>` to a colour name or hex: `"accent/30"`, `"#ffffff/8"`. Works wherever a colour is accepted.
+- **Text without a card behind it**: `outline` draws a line around the letters (`outline_width`, default 1.5 px), `shadow` a shifted copy behind them (`shadow_offset`, default `[0, size/14]`), `glow` a soft light spreading out (`glow_radius`, default a third of the size). They can be combined; each takes a colour, usually with an opacity (`"glow": "accent"`, `"shadow": "#000000/60"`).
+- **Stroke caps and blur**: `{"type":"arc","sweep":225,"thickness":10,"cap":"round","glow":"accent","glow_radius":18}`. Lines and arcs accept `"butt"` (default) or `"round"`. GPU glow extends past the box, up to 96 px (default three stroke widths or one third of the text size). Zero disables it. CPU fallback omits halos and decorative strokes.
+- **Glowing strokes**: `line` and `arc` take `glow` too. Layer several with `"accent/40"`-style colours for brighter cores.
+- **Text is measured as it is drawn.** Earlier versions measured text about a quarter narrower than Direct2D drew it, so themes had to give every text a `w`. That is no longer needed; text without `w` takes its real width, and `align: "center"` / `"right"` land where expected.
+- **Private fonts**: declare `"fonts":{"display":"fonts/Display.ttf"}` at the top level and set `"font":"display"` on a text node or button label. Use theme-relative paths (TTF or OTF, first face). Absolute paths, parent segments and links outside the folder are rejected. An unavailable face uses `ui`. The built-in names `ui` and `mono` are reserved.
+- **Letter spacing**: `{"type":"text","text":"SIGNAL","font":"display","letter_spacing":-1.5}`. Positive or negative pixels between letters affect both layout and drawing (default 0).
+- **Weight, slant and case**: `"weight": 700` (100 to 900), `"italic": true` and `"case": "upper"` (or `"lower"`) on a text node. They work with the built-in `ui` and `mono` fonts too. A face that lacks the weight or slant is thickened or slanted by the renderer, which is cruder than a real bold.
+- **Font adjustments**: a font can be declared with details instead of just its file: `"fonts":{"display":{"file":"fonts/Display[wght].ttf","weight":700,"shift_y":-0.06}}`. `weight` picks the weight of a variable font (declare the file twice under two names for two weights). `shift_y` moves the text down (positive) or up as a fraction of its size, for faces that sit higher or lower in their line than the built-in ones, so nodes need no per-font `y` corrections.
+- **Button labels**: `text_color` sets the label colour, `text_align: "center"` centres it on any shape (rectangular buttons keep it left by default).
+- **Clock parts**: `{time.hh}` and `{time.mm}` (also `ss`, `h12`, `ampm`) for stacked or split layouts.
+
 ### Pictures
+- `tint` paints the picture's shape in a colour and keeps only its transparency, so one white pattern follows every theme colour (`"tint": "accent/60"`). `radius` rounds the corners (half the box for a circle); it is ignored when `tint` is set.
 - `image.src` is a PNG or JPEG inside the theme folder. Large photos are shrunk to 1280 px on the long side when loaded.
 - `fit`: `"stretch"` (default, fills the box and distorts), `"cover"` (fills the box and crops, keeps proportions) or `"contain"` (whole picture inside the box).
 - **Picture folder**: when `src` names a folder (e.g. `"src": "photos"`), one `.png` / `.jpg` / `.jpeg` from it is shown, picked at random, and it cross-fades to another every `interval_secs` seconds (default `60`; `0` keeps the first pick). Users add their own pictures by dropping files into that folder; it is read again at every change. An empty or missing folder draws nothing.
@@ -166,31 +197,37 @@ Any node except `spacer` may also carry **`x`** and/or **`y`** (canvas pixels). 
 
 | Node `type` | Key Properties |
 |---|---|
-| `row` / `col` | `gap`, `padding`, `align` (`start`/`center`/`end`/`stretch`), `justify` (`start`/`center`/`end`/`between`/`around`), `card`, `border`, `radius`, `chamfer`, `shadow`, `solid`, `children` |
+| `row` / `col` | `gap`, `padding`, `align` (`start`/`center`/`end`/`stretch`), `justify` (`start`/`center`/`end`/`between`/`around`), `card`, `border`, `radius`, `chamfer`, `shadow`, `solid`, `blend`, `children` |
 | `state_switch` | Renders `states.<active_state>` with theme-configured fade/slide transition |
 | `spacer` | `flex` (default `1`) |
-| `text` | `text` (`{widget.key}` templates), `size`, `font` (`"ui"`/`"mono"`), `color`, `align` (`"left"`/`"center"`) |
+| `text` | `text` (`{widget.key}` templates), `size`, `blend`, `font` (`"ui"`/`"mono"`/theme alias), `letter_spacing`, `weight`, `italic`, `case`, `color`, `align` (`"left"`/`"center"`/`"right"`; give it a `w` wider than the text to see the alignment), `outline` + `outline_width`, `glow` + `glow_radius`, `shadow` + `shadow_offset` |
 | `bar` | `value_key` (`0..100`), `color` |
 | `ring` | `value_key` (`0..100`), `thickness`, `color`, `track_color`, `label` |
-| `button` | `label`, `sublabel`, `badge`, `status_key`, `shape` (`"rect"`/`"pill"`/`"circle"`), `borderless`, `active_state`, `font_size`, `on_click` |
+| `button` | `label`, `sublabel`, `badge`, `status_key`, `shape` (`"rect"`/`"pill"`/`"circle"`), `borderless`, `active_state`, `font`, `font_size`, `text_color`, `text_align` (`"center"`/`"left"`), `on_click` |
 | `badge` | Compact Web-style status pill: `text`, `color`, `dot` (`true` for glowing live dot) |
 | `divider` | Hairline separator: `orientation` (`"horizontal"`/`"vertical"`), `label`, `color` |
+| `line` | Straight line across its box: `dir` (`"h"` default / `"v"` / `"down"` / `"up"`), `color`, `thickness`, `cap`, `glow`, `glow_radius`, `blend` |
+| `arc` | Part of a circle fitted in its box: `start` (degrees clockwise from the top), `sweep` (default 360), `color`, `thickness`, `cap`, `glow`, `glow_radius`, `blend` |
 | `switch` | Sliding toggle switch: `label`, `value_key`, `on_click` |
 | `tabs` | Segmented tab bar: `items` (`[{ label, state, on_click }]`), `style` (`"pill"`/`"underline"`) |
 | `slider` | Interactive drag/click slider: `value_key`, `min`, `max`, `label`, `color`, `on_change` (supports `{value}`) |
 | `dropdown` | Standalone popup selector: `label`, `value_key`, `options` (or `items_key`), `on_select` (supports `{value}`, `{index}`) |
-| `icon` / `image` | `name`, `size`, `color` / `src` (theme-relative PNG or JPEG, or a folder of them), `opacity`, `backdrop`, `fit`, `interval_secs` |
+| `icon` / `image` | `name`, `size`, `color` / `src` (theme-relative PNG or JPEG, or a folder of them), `opacity`, `backdrop`, `fit`, `interval_secs`, `tint`, `radius`, `blend` |
 | `home_board` | Customizable drag-and-drop home screen grid (`columns`, `rows`, `gap`, `padding`, `header_height`, `title_size`, `edit_button_w/h`, `show_edit_button`) |
 | `favorites_bar` | Pinned app dock (`max_items`, `shape`, `gap`, `empty_text`) |
-| `widget_embed` | Inline app widget (`widget_id`, `variant`, `empty_text`) |
+| `widget_embed` | Inline app widget (`widget_id`, `variant`, `empty_text`, `card`, `solid`) |
 | `widget_grid` | Auto-populated app launcher (`columns`, `rows`, `gap`, `padding`, `card_height`, `font_size`, `title`) |
-| `settings_panel` | Unified Settings with dropdowns (`tab_position`, `layout`, `tab_style`, `row_height`, `tab_bg`, `tab_active_bg`, `row_bg`). Its tabs are fixed (`DISPLAY`, `ALERTS`, `APPS`, `CATALOG`, `SYSTEM`); an app's own settings open from its row in `APPS` |
+| `settings_panel` | Unified Settings with dropdowns and numeric sliders (`tab_position`, `layout`, `tab_style`, `row_height`, `tab_bg`, `tab_active_bg`, `row_bg`). Its tabs are fixed (`DISPLAY`, `ALERTS`, `APPS`, `CATALOG`, `SYSTEM`); an app's own settings open from its row in `APPS` |
 | `list` | Clickable/scrollable list (`items_key`, `title`, `row_height`, `font_size`, `padding`, `on_item_click`, `after_click_state`) |
+
+Numeric settings show the value and minus/plus buttons. Where the row has room
+for a slider, clicking or dragging the track previews the value and applies it on release.
 
 ---
 
 ## 4. Floating Windows (`windows`) & In-Panel Modals (`modals`)
 
+- **Window palette**: `"windows":{"tools":{"root":{"type":"col"},"palette":{"surface":"#172034","accent":"#89dfff"}}}`. Unspecified tokens inherit the active face palette. Use `"floating_frame":{"palette":{"text":"#f0e8dc"}}` for auto-generated app windows.
 - **`floating_frame`**: Theme-controlled frame styling for all floating apps (`card`, `border`, `radius`, `padding`, `gap`, `title_size`, `close_button_w`, `close_button_h`, `close_button_shape`, `lock_label`, `close_label`, `shadow`, `default_width_meters`, `default_distance_meters`, `default_curvature`).
 - **`windows.<id>`**: `{ "width_meters": 0.64, "distance_meters": 0.74, "curvature": 0.06, "canvas": { ... }, "swipe": { ... }, "state_sizes": { ... }, "root": { ... }, "states": { ... } }`
   - `state_sizes`: Optional per-state physical & canvas size overrides (e.g., wide TKL vs compact Flick keyboard).
@@ -202,5 +239,5 @@ Any node except `spacer` may also carry **`x`** and/or **`y`** (canvas pixels). 
 
 ## 5. Data Binding Keys & Commands
 
-- **Keys**: `time.hhmm`, `time.seconds`, `time.date`, `vr.elapsed`, `vr.hmd_battery`, `vr.hmd_battery_num`, `vr.left_battery`, `vr.right_battery`, `_win.<id>.curve_label`, `_win.<id>.curved`, `_win.<id>.locked`, `notifications.items`, `<app_id>.<key>`.
+- **Keys**: `time.hhmm`, `time.seconds`, `time.hh`, `time.mm`, `time.ss`, `time.h12`, `time.ampm`, `time.date`, `time.date_user`, `vr.elapsed`, `vr.hmd_battery`, `vr.hmd_battery_num`, `vr.left_battery`, `vr.right_battery`, `_win.<id>.curve_label`, `_win.<id>.curved`, `_win.<id>.locked`, `notifications.items`, `<app_id>.<key>`.
 - **`on_click` commands**: `"set_state:<state>"`, `"cycle_theme"`, `"open_window:<id>"`, `"close_window:<id>"`, `"toggle_window:<id>"`, `"window_curve:<id>"`, `"window_lock:<id>"`, `"open_modal:<id>"`, `"close_modal"`, `"toggle_modal:<id>"`, `"action:<id>"`, `"widget:<id>:<target>[:<event>]"`, `"flick:<id>:<target>"`, `"sys:select_theme:<id>"`, `"sys:select_language:<lang>"`, `"sys:toggle_widget:<id>"`, `"sys:toggle_hand"`, `"sys:toggle_preset"`, `"sys:wrist_nudge:<x|y|z|roll|width|opacity>:<delta>"`.

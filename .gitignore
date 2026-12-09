@@ -6,3 +6,5 @@ wristrig-notes/
 wristrig.json
 apps/*/
 widgets/*/
+# Themes come from the wristrig-themes repository; copies here are for local runs only.
+themes/*/

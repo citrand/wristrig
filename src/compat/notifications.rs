@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use serde::Deserialize;
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -131,7 +130,7 @@ impl RawCompatNotification {
 
 async fn run_websocket_listener(port: u16, event_tx: broadcast::Sender<AppEvent>) -> anyhow::Result<()> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let listener = TcpListener::bind(addr).await?;
+    let listener = crate::netbind::bind_tcp(addr, "notification websocket").await?;
     info!(%addr, "notification compatibility WebSocket listener bound");
 
     loop {
@@ -184,7 +183,7 @@ async fn run_websocket_listener(port: u16, event_tx: broadcast::Sender<AppEvent>
 
 async fn run_udp_listener(port: u16, event_tx: broadcast::Sender<AppEvent>) -> anyhow::Result<()> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let socket = UdpSocket::bind(addr).await?;
+    let socket = crate::netbind::bind_udp(addr, "notification udp").await?;
     info!(%addr, "notification compatibility UDP listener bound");
 
     let mut buf = vec![0u8; 65_535];

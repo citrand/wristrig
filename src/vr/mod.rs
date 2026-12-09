@@ -131,6 +131,9 @@ pub fn spawn_vr_runtime(
             let mut floating_host_meta: HashMap<String, (String, String, Option<serde_json::Value>)> =
                 HashMap::new();
             let mut floating_hidden: HashSet<String> = HashSet::new();
+            // Last accepted launcher tap per app: showing / hiding a window starts or stops its app's
+            // capture, so taps that arrive faster than that can settle are dropped.
+            let mut last_float_toggle: HashMap<String, Instant> = HashMap::new();
             let mut last_video_uv: HashMap<String, (f32, f32)> = HashMap::new();
             let mut notif_cfg = notif_cfg_rx.borrow().clone();
             let mut active_toasts: Vec<ActiveHudToast> = Vec::new();
@@ -444,6 +447,13 @@ pub fn spawn_vr_runtime(
                             }
                         }
                         SkinUiCommand::ToggleWidgetFloat(widget_id) => {
+                            if last_float_toggle
+                                .get(&widget_id)
+                                .is_some_and(|t| now.duration_since(*t) < FLOAT_TOGGLE_MIN_INTERVAL)
+                            {
+                                continue;
+                            }
+                            last_float_toggle.insert(widget_id.clone(), now);
                             let w_manifest_opt = widget_manifests
                                 .lock()
                                 .ok()
@@ -1004,6 +1014,9 @@ fn open_floating_def(
         Err(err) => warn!(window = %win_id, error = %err, "failed to build floating window renderer"),
     }
 }
+
+/// Minimum time between two accepted launcher taps on the same app.
+const FLOAT_TOGGLE_MIN_INTERVAL: Duration = Duration::from_millis(350);
 
 const HUD_TOAST_CANVAS_W: u32 = 560;
 const HUD_TOAST_CANVAS_H: u32 = 264;

@@ -17,7 +17,6 @@ use rosc::{OscPacket, OscType};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -286,7 +285,7 @@ async fn run_ws_server(
     event_tx: tokio::sync::broadcast::Sender<crate::events::AppEvent>,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let listener = TcpListener::bind(addr).await?;
+    let listener = crate::netbind::bind_tcp(addr, "widget websocket").await?;
     info!(%addr, "Widget Host WebSocket v1 listening");
 
     loop {
@@ -436,7 +435,7 @@ async fn run_http_server(
     event_tx: tokio::sync::broadcast::Sender<crate::events::AppEvent>,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let listener = TcpListener::bind(addr).await?;
+    let listener = crate::netbind::bind_tcp(addr, "widget http").await?;
     info!(%addr, "Widget Host HTTP v1 listening (/api/widgets/<id>/state, /api/notifications)");
 
     loop {
@@ -677,7 +676,7 @@ async fn write_http_response(
 /// Optional UDP OSC receiver storing incoming OSC values under `osc.<address>`.
 async fn run_osc_receiver(port: u16, store: WidgetStateStore) -> anyhow::Result<()> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let socket = UdpSocket::bind(addr).await?;
+    let socket = crate::netbind::bind_udp(addr, "widget osc").await?;
     info!(%addr, "Widget Host UDP OSC receiver listening");
 
     let mut buf = vec![0u8; 65_535];

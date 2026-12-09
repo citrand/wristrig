@@ -7,6 +7,7 @@ mod compat;
 mod config;
 mod events;
 mod i18n;
+mod netbind;
 mod skin;
 mod vr;
 mod widgets;

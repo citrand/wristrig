@@ -981,6 +981,19 @@ impl ManagedWidgetSupervisor {
             cmd.env(k, v);
         }
 
+        // The core is a GUI process. Without this, every console app it starts gets a console window
+        // of its own, and a terminal that keeps the tab of a killed process open collects one per
+        // start. With the debug console on, apps still inherit it so their output stays visible.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Console::GetConsoleWindow;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if unsafe { GetConsoleWindow() }.0.is_null() {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+        }
+
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn managed widget command '{}'", cmd_path.display()))?;

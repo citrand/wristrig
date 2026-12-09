@@ -83,25 +83,32 @@ pub fn spawn_vr_runtime(
                 }
             };
 
-            let mut backend = match OpenVrOverlayBackend::connect(
-                wrist_config,
-                canvas_width,
-                canvas_height,
-                &actions_manifest_path,
-            ) {
-                Ok(mut b) => {
-                    b.set_skin_metrics(canvas_width, canvas_height, renderer.anchor());
-                    let registered = b.is_steamvr_autolaunch();
-                    store.set("_sys", "steamvr_autolaunch", Value::Bool(registered));
-                    let _ = ui_cmd_tx.send(SkinUiCommand::SystemCommand("refresh_settings".to_string()));
-                    b
-                }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "SteamVR is not running or OpenVR failed to initialize; running without VR overlay"
-                    );
-                    return;
+            // SteamVR may not be up yet (or not answering yet): keep trying rather than leave
+            // a WristRig that runs but can never show anything.
+            let mut waiting_said = false;
+            let mut backend = loop {
+                match OpenVrOverlayBackend::connect(
+                    wrist_config.clone(),
+                    canvas_width,
+                    canvas_height,
+                    &actions_manifest_path,
+                ) {
+                    Ok(mut b) => {
+                        b.set_skin_metrics(canvas_width, canvas_height, renderer.anchor());
+                        let registered = b.is_steamvr_autolaunch();
+                        store.set("_sys", "steamvr_autolaunch", Value::Bool(registered));
+                        let _ = ui_cmd_tx.send(SkinUiCommand::SystemCommand("refresh_settings".to_string()));
+                        crate::notice::steamvr_connected();
+                        break b;
+                    }
+                    Err(err) => {
+                        if !waiting_said {
+                            waiting_said = true;
+                            warn!(error = %err, "could not connect to SteamVR; waiting for it");
+                            crate::notice::waiting_for_steamvr();
+                        }
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
                 }
             };
 

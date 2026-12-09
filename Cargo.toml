@@ -1,6 +1,6 @@
 [package]
 name = "wristrig"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2024"
 license = "MIT"
 description = "SteamVR wrist-mounted modular overlay and skinnable launcher"
@@ -41,9 +41,11 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Security",
   "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
   "Win32_System_Memory",
   "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

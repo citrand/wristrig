@@ -40,16 +40,33 @@ use crate::widgets::store::WidgetStateStore;
 #[tokio::main]
 async fn main() -> Result<()> {
     // A second copy would fight the first over the overlay, the ports and the settings file.
-    let Some(_single_instance) = SingleInstance::acquire() else {
-        eprintln!("WristRig is already running.");
-        return Ok(());
+    let _single_instance = match SingleInstance::acquire() {
+        Some(lock) => lock,
+        // Said out loud: WristRig has no window, so a start that does nothing looks broken.
+        // The copy that is running may be one that never managed to show anything, so offer
+        // to replace it instead of sending the person to Task Manager.
+        None => {
+            if !notice::ask(notice::ALREADY_RUNNING) {
+                return Ok(());
+            }
+            notice::end_other_copies();
+            match SingleInstance::acquire_named("WristRig.SingleInstance", 5_000) {
+                Some(lock) => lock,
+                None => {
+                    notice::ask_ok(notice::COULD_NOT_END);
+                    return Ok(());
+                }
+            }
+        }
     };
     catalog::cleanup_previous_update_binary();
 
     let (mut config, mut safe_reason) = AppConfig::load_or_safe_mode();
     let cli_debug = std::env::args().any(|a| a == "--debug" || a == "--console");
     set_debug_console_enabled(config.debug_console || cli_debug);
+    log_file::open(&config::user_data_dir());
     init_tracing();
+    info!(version = env!("CARGO_PKG_VERSION"), "WristRig starting");
 
     info!(
         skin = %config.skin.active,
@@ -1164,6 +1181,7 @@ struct ConditionalStderrWriter {
 
 impl std::io::Write for ConditionalStderrWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        log_file::write(buf);
         if !self.enabled {
             return Ok(buf.len());
         }
@@ -1197,8 +1215,126 @@ fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_ansi(false)
         .with_writer(ConditionalStderr)
         .init();
+}
+
+/// `wristrig.log` in the settings folder: what this start did, for when someone reports that
+/// nothing appeared. The start before it is kept as `wristrig.previous.log`.
+mod log_file {
+    use std::fs::File;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    /// Enough for days of running; past it the file stops growing.
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+    static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
+
+    pub fn open(dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join("wristrig.log");
+        let _ = std::fs::rename(&path, dir.join("wristrig.previous.log"));
+        if let (Ok(file), Ok(mut slot)) = (File::create(&path), FILE.lock()) {
+            *slot = Some((file, 0));
+        }
+    }
+
+    pub fn write(buf: &[u8]) {
+        let Ok(mut slot) = FILE.lock() else { return };
+        if let Some((file, written)) = slot.as_mut() {
+            if *written < MAX_BYTES {
+                let _ = file.write_all(buf);
+                *written += buf.len() as u64;
+            }
+        }
+    }
+}
+
+/// Small desktop messages for the moments WristRig would otherwise say nothing at all.
+pub(crate) mod notice {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub const ALREADY_RUNNING: &str = "WristRig is already running. Look at the back of your left wrist in SteamVR.\n\nIf nothing is there, WristRig can close that copy and start again.\nStart again?\n\nWristRig はすでに起動しています。SteamVR の中で左手首の甲を見てください。\n\n何も出ていない場合は、起動中の WristRig を終了して起動し直せます。\n起動し直しますか？";
+    pub const COULD_NOT_END: &str = "The running WristRig could not be closed.\nEnd wristrig.exe in Task Manager, then start WristRig again.\n\n起動中の WristRig を終了できませんでした。\nタスクマネージャーで wristrig.exe を終了してから、起動し直してください。";
+    pub const WAITING_FOR_STEAMVR: &str = "WristRig could not connect to SteamVR.\nIt keeps running and appears on your left wrist once SteamVR is up.\n\nKeep waiting?  (No closes WristRig.)\n\nSteamVR に接続できませんでした。\nWristRig は起動したまま待機し、SteamVR が起動すると左手首に表示されます。\n\nこのまま待ちますか？（「いいえ」で WristRig を終了します）";
+
+    static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(windows)]
+    fn message_box(text: &str, yes_no: bool) -> bool {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDYES, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        };
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (body, title) = (wide(text), wide("WristRig"));
+        let buttons = if yes_no { MB_YESNO } else { MB_OK };
+        let style = buttons | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST;
+        unsafe { MessageBoxW(None, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), style) == IDYES }
+    }
+
+    #[cfg(not(windows))]
+    fn message_box(text: &str, _yes_no: bool) -> bool {
+        eprintln!("{text}");
+        false
+    }
+
+    /// A yes/no question; waits for the answer.
+    pub fn ask(text: &str) -> bool {
+        message_box(text, true)
+    }
+
+    /// A message with only OK; waits until it is closed.
+    pub fn ask_ok(text: &str) {
+        message_box(text, false);
+    }
+
+    /// SteamVR could not be reached. Asked from its own thread so the retries go on meanwhile;
+    /// "No" closes WristRig, unless it has connected by the time the answer comes.
+    pub fn waiting_for_steamvr() {
+        std::thread::spawn(|| {
+            if !ask(WAITING_FOR_STEAMVR) && !CONNECTED.load(Ordering::Relaxed) {
+                // The apps are in a job that closes with this process.
+                std::process::exit(0);
+            }
+        });
+    }
+
+    pub fn steamvr_connected() {
+        CONNECTED.store(true, Ordering::Relaxed);
+    }
+
+    /// Close every other running `wristrig.exe` (its apps close with it).
+    #[cfg(windows)]
+    pub fn end_other_copies() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+            let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("wristrig.exe") && entry.th32ProcessID != std::process::id() {
+                    if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
+                        let _ = TerminateProcess(process, 0);
+                        let _ = CloseHandle(process);
+                    }
+                }
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn end_other_copies() {}
 }
 
 /// Held for the life of the process; a second WristRig finds it taken and exits.

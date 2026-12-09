@@ -4,10 +4,10 @@
     {
       "id": "keyboard",
       "name": "Keyboard",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "author": "citrand",
       "description": "Standard Tenkeyless (TKL) + compact Japanese Flick VR keyboard with externalized US/JIS layouts, Copy/Paste, and VRChat OSC.",
-      "release_notes": "Added compact Flick auto-resizing, modifier stacking, and OSC-only preview bar.",
+      "release_notes": "Added key sounds with a choice of sound type, volume, and an optional hover sound, all adjustable in the app settings.",
       "tags": ["keyboard", "input", "flick", "osc"],
       "min_wristrig_version": "0.1.0",
       "zip_url": "https://github.com/citrand/wristrig-widgets/releases/latest/download/wristrig-keyboard.zip",

@@ -147,6 +147,12 @@ pub struct OpenVrOverlayBackend {
     base_relative_transform: HmdMatrix34_t,
     relative_transform: HmdMatrix34_t,
     attached_device: u32,
+    /// The absolute pose of a world-mounted panel has been handed to SteamVR.
+    world_applied: bool,
+    /// The user hid the main panel (long press); it stays hidden until toggled again.
+    main_hidden: bool,
+    /// Floating windows that "hide everything" hid, to bring back on the next toggle.
+    all_hidden_restore: Option<Vec<String>>,
     is_visible: bool,
     last_hover_targets: [Option<VrPointerTarget>; 2],
     smoothed_pointer: [Option<(VrPointerTarget, f32, f32)>; 2],
@@ -243,6 +249,9 @@ impl OpenVrOverlayBackend {
             base_relative_transform: relative_transform,
             relative_transform,
             attached_device: K_UN_TRACKED_DEVICE_INDEX_INVALID,
+            world_applied: false,
+            main_hidden: false,
+            all_hidden_restore: None,
             is_visible: false,
             last_hover_targets: [None, None],
             smoothed_pointer: [None, None],
@@ -341,16 +350,62 @@ impl OpenVrOverlayBackend {
 
             let shift = matrix34_from_euler_translation([0.0, 0.0, 0.0], [0.0, delta_y, 0.0]);
             self.relative_transform = matrix34_mul(&self.base_relative_transform, &shift);
-            if self.attached_device != K_UN_TRACKED_DEVICE_INDEX_INVALID {
-                unsafe {
-                    let _ = ((*self.client.overlay).SetOverlayTransformTrackedDeviceRelative)(
+            self.push_main_transform();
+            debug!(active_content_height = clamped, delta_y, "updated anchor-locked overlay bounds");
+        }
+    }
+
+    /// Hand the main panel's current transform to SteamVR: an absolute pose when it is mounted
+    /// in the play space, otherwise relative to the device it is attached to.
+    fn push_main_transform(&self) {
+        unsafe {
+            let ov = &*self.client.overlay;
+            if self.config.hand == WristHand::World {
+                if self.world_applied {
+                    let _ = (ov.SetOverlayTransformAbsolute)(
                         self.handle,
-                        self.attached_device,
+                        TRACKING_UNIVERSE_STANDING,
                         &self.relative_transform,
                     );
                 }
+            } else if self.attached_device != K_UN_TRACKED_DEVICE_INDEX_INVALID {
+                let _ = (ov.SetOverlayTransformTrackedDeviceRelative)(
+                    self.handle,
+                    self.attached_device,
+                    &self.relative_transform,
+                );
             }
-            debug!(active_content_height = clamped, delta_y, "updated anchor-locked overlay bounds");
+        }
+    }
+
+    /// Hide or show the main panel. Floating windows are left as they are.
+    pub fn toggle_main_hidden(&mut self) -> bool {
+        self.main_hidden = !self.main_hidden;
+        info!(hidden = self.main_hidden, "toggled main panel visibility");
+        self.main_hidden
+    }
+
+    /// Hide the main panel and every open floating window, or bring back what this hid.
+    pub fn toggle_all_hidden(&mut self) {
+        if let Some(ids) = self.all_hidden_restore.take() {
+            for id in ids {
+                self.set_floating_hidden(&id, false);
+            }
+            self.main_hidden = false;
+            info!("showed everything again");
+        } else {
+            let ids: Vec<String> = self
+                .floating
+                .iter()
+                .filter(|(_, slot)| !slot.hidden)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                self.set_floating_hidden(id, true);
+            }
+            self.main_hidden = true;
+            info!(windows = ids.len(), "hid the main panel and all floating windows");
+            self.all_hidden_restore = Some(ids);
         }
     }
 
@@ -362,6 +417,7 @@ impl OpenVrOverlayBackend {
         self.anchor_base_height_m = None;
         self.gaze = GazeHysteresis::new(self.config.show_angle_deg, self.config.hide_angle_deg);
         self.attached_device = K_UN_TRACKED_DEVICE_INDEX_INVALID;
+        self.world_applied = false;
 
         unsafe {
             let ov = &*self.client.overlay;
@@ -1107,6 +1163,9 @@ impl OpenVrOverlayBackend {
         let target_idx = match self.config.hand {
             WristHand::Left => left_idx,
             WristHand::Right => right_idx,
+            WristHand::Head => K_UN_TRACKED_DEVICE_INDEX_HMD,
+            // Not attached to a device: placed in the play space below.
+            WristHand::World => K_UN_TRACKED_DEVICE_INDEX_INVALID,
         };
 
         if target_idx != K_UN_TRACKED_DEVICE_INDEX_INVALID && target_idx != self.attached_device {
@@ -1131,6 +1190,27 @@ impl OpenVrOverlayBackend {
         if poses[K_UN_TRACKED_DEVICE_INDEX_HMD as usize].bPoseIsValid {
             self.last_hmd_mat =
                 Some(poses[K_UN_TRACKED_DEVICE_INDEX_HMD as usize].mDeviceToAbsoluteTracking);
+        }
+
+        // A world-mounted panel that was never placed starts in front of the wearer; that spot
+        // is reported back like a finished grab so it is saved.
+        let mut placed_world_config: Option<WristConfig> = None;
+        if self.config.hand == WristHand::World {
+            if self.config.world_position.is_none() && self.last_hmd_mat.is_some() {
+                let spot = compute_floating_world_transform(self.last_hmd_mat.as_ref(), 0.5);
+                let (rot_deg, pos) = matrix34_to_euler_translation(&spot);
+                self.config.world_rotation = rot_deg;
+                self.config.world_position = Some(pos);
+                self.base_relative_transform = compute_wrist_transform(&self.config);
+                self.relative_transform = self.base_relative_transform;
+                self.anchor_base_height_m = None;
+                placed_world_config = Some(self.config.clone());
+                info!(pos = ?pos, "placed the world-mounted panel in front of the wearer");
+            }
+            if !self.world_applied && self.config.world_position.is_some() {
+                self.world_applied = true;
+                self.push_main_transform();
+            }
         }
 
         // Smoothly fade in and track global opacity for all visible 3D floating windows.
@@ -1221,14 +1301,24 @@ impl OpenVrOverlayBackend {
 
         // Compute overlay world transform and gaze-to-wrist hysteresis.
         let mut overlay_world_opt = None;
-        let gaze = if target_idx != K_UN_TRACKED_DEVICE_INDEX_INVALID
+        let mount_world: Option<HmdMatrix34_t> = if self.config.hand == WristHand::World {
+            self.world_applied.then_some(self.relative_transform)
+        } else if target_idx != K_UN_TRACKED_DEVICE_INDEX_INVALID
             && (target_idx as usize) < poses.len()
-            && poses[K_UN_TRACKED_DEVICE_INDEX_HMD as usize].bPoseIsValid
             && poses[target_idx as usize].bPoseIsValid
         {
+            Some(matrix34_mul(
+                &poses[target_idx as usize].mDeviceToAbsoluteTracking,
+                &self.relative_transform,
+            ))
+        } else {
+            None
+        };
+        let gaze = if let (Some(overlay_world), true) = (
+            mount_world,
+            poses[K_UN_TRACKED_DEVICE_INDEX_HMD as usize].bPoseIsValid,
+        ) {
             let hmd_mat = &poses[K_UN_TRACKED_DEVICE_INDEX_HMD as usize].mDeviceToAbsoluteTracking;
-            let ctrl_mat = &poses[target_idx as usize].mDeviceToAbsoluteTracking;
-            let overlay_world = matrix34_mul(ctrl_mat, &self.relative_transform);
             overlay_world_opt = Some(overlay_world);
 
             let hmd_pos = matrix34_translation(hmd_mat);
@@ -1254,13 +1344,21 @@ impl OpenVrOverlayBackend {
                 ..
             })
         );
-        let base_vis = if grabbing_main { 1.0 } else { gaze.opacity };
+        // On the head or in the play space there is no wrist to raise: the panel stays shown.
+        let always_shown = !self.config.hand.is_controller() && overlay_world_opt.is_some();
+        let base_vis = if self.main_hidden {
+            0.0
+        } else if grabbing_main || always_shown {
+            1.0
+        } else {
+            gaze.opacity
+        };
         self.apply_visibility(base_vis * self.config.opacity.clamp(0.25, 1.0));
 
         // Dual-hand raycast: opposite hand can hit both wrist + floating windows;
         // wrist hand can also hit all 3D floating windows (enables two-handed typing on keyboards).
         let mut pointer_events: Vec<TargetedPointerEvent> = Vec::new();
-        let mut grabbed_wrist_config: Option<WristConfig> = None;
+        let mut grabbed_wrist_config: Option<WristConfig> = placed_world_config;
 
         let hand_devices = [left_idx, right_idx];
         let hand_valid = [
@@ -1271,9 +1369,10 @@ impl OpenVrOverlayBackend {
                 && (right_idx as usize) < poses.len()
                 && poses[right_idx as usize].bPoseIsValid,
         ];
+        // The hand that wears the panel cannot point at it; any other mount takes both hands.
         let allow_main = [
-            self.config.hand == WristHand::Right,
-            self.config.hand == WristHand::Left,
+            self.config.hand != WristHand::Left,
+            self.config.hand != WristHand::Right,
         ];
 
         let mut hits: [Option<(f32, VrPointerTarget, f32, f32, [f32; 3], [f32; 3])>; 2] =
@@ -1353,23 +1452,17 @@ impl OpenVrOverlayBackend {
                 let target_world = matrix34_mul(ptr_mat, &grab.rel_to_pointer);
                 match &grab.target {
                     VrPointerTarget::Main => {
-                        if target_idx != K_UN_TRACKED_DEVICE_INDEX_INVALID
+                        if self.config.hand == WristHand::World {
+                            self.relative_transform = target_world;
+                            self.push_main_transform();
+                        } else if target_idx != K_UN_TRACKED_DEVICE_INDEX_INVALID
                             && (target_idx as usize) < poses.len()
                             && poses[target_idx as usize].bPoseIsValid
                         {
                             let wrist_mat = &poses[target_idx as usize].mDeviceToAbsoluteTracking;
                             let inv_wrist = matrix34_inverse_rigid(wrist_mat);
                             self.relative_transform = matrix34_mul(&inv_wrist, &target_world);
-                            if self.attached_device != K_UN_TRACKED_DEVICE_INDEX_INVALID {
-                                unsafe {
-                                    let _ = ((*self.client.overlay)
-                                        .SetOverlayTransformTrackedDeviceRelative)(
-                                        self.handle,
-                                        self.attached_device,
-                                        &self.relative_transform,
-                                    );
-                                }
-                            }
+                            self.push_main_transform();
                         }
                         if hand_inputs[h].stick_y.abs() > 0.12 {
                             self.config.width_meters =
@@ -1419,13 +1512,11 @@ impl OpenVrOverlayBackend {
                         let unshift =
                             matrix34_from_euler_translation([0.0, 0.0, 0.0], [0.0, -delta_y, 0.0]);
                         let base_local = matrix34_mul(&self.relative_transform, &unshift);
-                        let preset_mat =
-                            compute_wrist_preset_mat(self.config.hand, self.config.preset);
+                        let mount_mat = compute_mount_base_mat(&self.config);
                         let user_offset =
-                            matrix34_mul(&matrix34_inverse_rigid(&preset_mat), &base_local);
+                            matrix34_mul(&matrix34_inverse_rigid(&mount_mat), &base_local);
                         let (rot_deg, pos) = matrix34_to_euler_translation(&user_offset);
-                        self.config.position_offset = pos;
-                        self.config.rotation_offset = rot_deg;
+                        set_mount_offset(&mut self.config, rot_deg, pos);
                         self.base_relative_transform = compute_wrist_transform(&self.config);
                         grabbed_wrist_config = Some(self.config.clone());
                         info!(
@@ -1447,6 +1538,26 @@ impl OpenVrOverlayBackend {
             .map(matrix34_translation)
             .unwrap_or([0.0, 1.5, 0.0]);
         let mut toggle_keyboard_requested = false;
+        for h in 0..2 {
+            // Reported on release, when the hand may already have left the panel.
+            if hand_inputs[h].toggle_keyboard_down {
+                self.trigger_haptic(hand_devices[h], 1800);
+                toggle_keyboard_requested = true;
+            }
+            if hand_inputs[h].toggle_panel_down {
+                self.trigger_haptic(hand_devices[h], 3000);
+                // After "hide everything", the same hold brings everything back.
+                if self.all_hidden_restore.is_some() {
+                    self.toggle_all_hidden();
+                } else {
+                    self.toggle_main_hidden();
+                }
+            }
+            if hand_inputs[h].toggle_all_down {
+                self.trigger_haptic(hand_devices[h], 3000);
+                self.toggle_all_hidden();
+            }
+        }
         let mut resize_badge: Option<([f32; 3], [f32; 3])> = None;
 
         // Handle active corner-drag resize on a floating window.
@@ -1610,11 +1721,6 @@ impl OpenVrOverlayBackend {
                         }
                     }
                     _ => {}
-                }
-
-                if hand_inputs[h].toggle_keyboard_down {
-                    self.trigger_haptic(hand_devices[h], 1800);
-                    toggle_keyboard_requested = true;
                 }
 
                 if hand_inputs[h].clicked_down {
@@ -2555,13 +2661,63 @@ fn compute_wrist_preset_mat(hand: WristHand, preset: WristPreset) -> HmdMatrix34
                 [1.0, 0.0, 0.0, 0.115],
             ],
         },
+        // Not on a wrist: see `compute_mount_base_mat`.
+        (WristHand::Head | WristHand::World, _) => matrix34_from_euler_translation([0.0; 3], [0.0; 3]),
+    }
+}
+
+/// Where the panel sits before the user's own offset, relative to what it is mounted on.
+fn compute_mount_base_mat(config: &WristConfig) -> HmdMatrix34_t {
+    match config.hand {
+        WristHand::Left | WristHand::Right => compute_wrist_preset_mat(config.hand, config.preset),
+        // In front of the face and a little below the line of sight, facing the wearer.
+        WristHand::Head => matrix34_from_euler_translation([0.0; 3], HEAD_MOUNT_POSITION),
+        // The offset is the pose in the play space itself.
+        WristHand::World => matrix34_from_euler_translation([0.0; 3], [0.0; 3]),
+    }
+}
+
+/// Default spot of a head-mounted panel in headset space (metres; -Z is forward).
+const HEAD_MOUNT_POSITION: [f32; 3] = [0.0, -0.10, -0.45];
+/// Where a world-mounted panel is assumed to be until it has been placed.
+const WORLD_MOUNT_FALLBACK_POSITION: [f32; 3] = [0.0, 1.2, -0.5];
+
+/// The user's own offset (rotation in degrees, position) for the current mount.
+fn mount_offset(config: &WristConfig) -> ([f32; 3], [f32; 3]) {
+    match config.hand {
+        WristHand::Left | WristHand::Right => (config.rotation_offset, config.position_offset),
+        WristHand::Head => (config.head_rotation_offset, config.head_position_offset),
+        WristHand::World => (
+            config.world_rotation,
+            config.world_position.unwrap_or(WORLD_MOUNT_FALLBACK_POSITION),
+        ),
+    }
+}
+
+/// Store an offset for the current mount only, so each mount keeps its own placement.
+fn set_mount_offset(config: &mut WristConfig, rot_deg: [f32; 3], pos: [f32; 3]) {
+    match config.hand {
+        WristHand::Left | WristHand::Right => {
+            config.rotation_offset = rot_deg;
+            config.position_offset = pos;
+        }
+        WristHand::Head => {
+            config.head_rotation_offset = rot_deg;
+            config.head_position_offset = pos;
+        }
+        WristHand::World => {
+            config.world_rotation = rot_deg;
+            config.world_position = Some(pos);
+        }
     }
 }
 
 fn compute_wrist_transform(config: &WristConfig) -> HmdMatrix34_t {
-    let base_mat = compute_wrist_preset_mat(config.hand, config.preset);
-    let user_offset = matrix34_from_euler_translation(config.rotation_offset, config.position_offset);
-    matrix34_mul(&base_mat, &user_offset)
+    let (rot_deg, pos) = mount_offset(config);
+    matrix34_mul(
+        &compute_mount_base_mat(config),
+        &matrix34_from_euler_translation(rot_deg, pos),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -2791,5 +2947,73 @@ mod d3d11_tex {
             tex.GetDesc(&mut desc);
         }
         (desc.Width, desc.Height, desc.Format)
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    #[test]
+    fn head_mount_sits_in_front_of_the_face_facing_the_wearer() {
+        let config = WristConfig { hand: WristHand::Head, ..WristConfig::default() };
+        let mat = compute_wrist_transform(&config);
+        assert!(close(matrix34_translation(&mat), HEAD_MOUNT_POSITION));
+        // Headset space looks down -Z, so a panel in front must face +Z to be read.
+        assert!(close(matrix34_axis_z(&mat), [0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn world_mount_uses_the_stored_pose_as_is() {
+        let config = WristConfig {
+            hand: WristHand::World,
+            world_position: Some([0.4, 1.3, -0.8]),
+            world_rotation: [0.0, 30.0, 0.0],
+            ..WristConfig::default()
+        };
+        let mat = compute_wrist_transform(&config);
+        assert!(close(matrix34_translation(&mat), [0.4, 1.3, -0.8]));
+        let (rot, pos) = matrix34_to_euler_translation(&mat);
+        assert!(close(pos, [0.4, 1.3, -0.8]));
+        assert!(close(rot, [0.0, 30.0, 0.0]));
+    }
+
+    /// Moving the panel on one mount must not disturb where it sits on the others.
+    #[test]
+    fn each_mount_keeps_its_own_placement() {
+        let mut config = WristConfig::default();
+        let wrist_before = compute_wrist_transform(&config);
+
+        config.hand = WristHand::Head;
+        set_mount_offset(&mut config, [0.0, 10.0, 0.0], [0.05, 0.0, 0.0]);
+        config.hand = WristHand::World;
+        set_mount_offset(&mut config, [0.0, 90.0, 0.0], [1.0, 1.0, 1.0]);
+
+        assert_eq!(config.world_position, Some([1.0, 1.0, 1.0]));
+        assert_eq!(config.head_position_offset, [0.05, 0.0, 0.0]);
+        config.hand = WristHand::Left;
+        let wrist_after = compute_wrist_transform(&config);
+        assert!(close(matrix34_translation(&wrist_before), matrix34_translation(&wrist_after)));
+        assert_eq!(config.position_offset, WristConfig::default().position_offset);
+    }
+
+    /// A config saved before these mounts existed still loads, and the new mounts round-trip.
+    #[test]
+    fn wrist_config_reads_old_files_and_round_trips_new_mounts() {
+        let old: WristConfig = serde_json::from_str(r#"{"hand":"right","preset":"back_of_wrist"}"#).unwrap();
+        assert_eq!(old.hand, WristHand::Right);
+        assert_eq!(old.world_position, None);
+
+        let mut config = WristConfig { hand: WristHand::World, ..WristConfig::default() };
+        let unplaced = serde_json::to_value(&config).unwrap();
+        assert_eq!(unplaced["hand"], "world");
+        assert!(unplaced.get("world_position").is_none());
+        config.world_position = Some([0.0, 1.2, -0.5]);
+        let back: WristConfig = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(back.world_position, Some([0.0, 1.2, -0.5]));
     }
 }

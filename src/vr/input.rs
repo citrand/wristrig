@@ -27,6 +27,8 @@ const GRIP_RELEASE_THRESHOLD: f32 = 0.35;
 const CLICK_DEBOUNCE: Duration = Duration::from_millis(45);
 const REPEAT_INITIAL_DELAY: Duration = Duration::from_millis(380);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(75);
+/// Holding the keyboard button this long hides or shows the main panel instead.
+const PANEL_TOGGLE_HOLD: Duration = Duration::from_millis(600);
 
 /// Output of a single IVRInput polling tick for one hand.
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,7 +38,12 @@ pub struct PointerInputFrame {
     pub trigger_repeat: bool,
     pub right_clicked_down: bool,
     pub middle_clicked_down: bool,
+    /// The keyboard button was released after a short press that began over a panel.
     pub toggle_keyboard_down: bool,
+    /// The keyboard button was held (anywhere), or the dedicated action was pressed.
+    pub toggle_panel_down: bool,
+    /// The dedicated "hide / show everything" action was pressed. Unbound by default.
+    pub toggle_all_down: bool,
     pub stick_y: f32,
     pub grip_pressed: bool,
     pub grip_just_pressed: bool,
@@ -53,9 +60,46 @@ struct HandInputState {
     right_pressed: bool,
     middle_pressed: bool,
     kb_pressed: bool,
+    /// The held keyboard button began over a panel, so it is captured from the game.
+    kb_capturing: bool,
+    kb_held_since: Option<Instant>,
+    kb_long_fired: bool,
+    panel_action_pressed: bool,
+    all_action_pressed: bool,
     last_click_at: Option<Instant>,
     trigger_held_since: Option<Instant>,
     last_repeat_at: Option<Instant>,
+}
+
+impl HandInputState {
+    /// Advance the keyboard button by one frame. It does two things: a short press that began
+    /// over a panel toggles the keyboard when it is released; holding it, wherever the hand
+    /// points, toggles the main panel. Only a press that began over a panel is captured from
+    /// the game. Returns `(toggle_keyboard, toggle_panel)`.
+    fn step_keyboard_button(&mut self, down: bool, hovering_panel: bool, now: Instant) -> (bool, bool) {
+        let mut toggle_keyboard = false;
+        let mut toggle_panel = false;
+        if !self.kb_pressed && down {
+            self.kb_pressed = true;
+            self.kb_capturing = hovering_panel;
+            self.kb_held_since = Some(now);
+            self.kb_long_fired = false;
+        } else if self.kb_pressed && down {
+            let held_long = self
+                .kb_held_since
+                .is_some_and(|since| now.duration_since(since) >= PANEL_TOGGLE_HOLD);
+            if held_long && !self.kb_long_fired {
+                self.kb_long_fired = true;
+                toggle_panel = true;
+            }
+        } else if self.kb_pressed {
+            toggle_keyboard = self.kb_capturing && !self.kb_long_fired;
+            self.kb_pressed = false;
+            self.kb_capturing = false;
+            self.kb_held_since = None;
+        }
+        (toggle_keyboard, toggle_panel)
+    }
 }
 
 /// Manages `main`, `trigger`, `stick`, `grip`, and `buttons` action sets for both hands independently.
@@ -78,6 +122,8 @@ pub struct VrInputManager {
     act_middle_click_capture: VRActionHandle_t,
     act_toggle_keyboard: VRActionHandle_t,
     act_toggle_keyboard_capture: VRActionHandle_t,
+    act_toggle_panel: VRActionHandle_t,
+    act_toggle_all: VRActionHandle_t,
     hand_left: VRInputValueHandle_t,
     hand_right: VRInputValueHandle_t,
     left: HandInputState,
@@ -122,6 +168,9 @@ impl VrInputManager {
                 get_action(fn_tbl, "/actions/main/in/toggle_keyboard").unwrap_or(0);
             let act_toggle_keyboard_capture =
                 get_action(fn_tbl, "/actions/buttons/in/toggle_keyboard_capture").unwrap_or(0);
+            let act_toggle_panel =
+                get_action(fn_tbl, "/actions/main/in/toggle_panel").unwrap_or(0);
+            let act_toggle_all = get_action(fn_tbl, "/actions/main/in/toggle_all").unwrap_or(0);
 
             let hand_left = get_input_source(fn_tbl, "/user/hand/left")?;
             let hand_right = get_input_source(fn_tbl, "/user/hand/right")?;
@@ -147,6 +196,8 @@ impl VrInputManager {
                 act_middle_click_capture,
                 act_toggle_keyboard,
                 act_toggle_keyboard_capture,
+                act_toggle_panel,
+                act_toggle_all,
                 hand_left,
                 hand_right,
                 left: HandInputState::default(),
@@ -206,7 +257,7 @@ impl VrInputManager {
                     nPriority: K_N_ACTION_SET_OVERLAY_GLOBAL_PRIORITY_MIN,
                 });
             }
-            if set_b != 0 && (hovering || st.right_pressed || st.middle_pressed || st.kb_pressed) {
+            if set_b != 0 && (hovering || st.right_pressed || st.middle_pressed || st.kb_capturing) {
                 sets.push(VRActiveActionSet_t {
                     ulActionSet: set_b,
                     ulRestrictedToDevice: dev,
@@ -388,10 +439,14 @@ impl VrInputManager {
                 fn_tbl,
                 self.act_toggle_keyboard,
                 self.act_toggle_keyboard_capture,
-                hovering_panel || st.kb_pressed,
+                hovering_panel || st.kb_capturing,
                 restrict_device,
             )
         };
+        let panel_action_raw =
+            unsafe { read_digital(fn_tbl, self.act_toggle_panel, 0, false, restrict_device) };
+        let all_action_raw =
+            unsafe { read_digital(fn_tbl, self.act_toggle_all, 0, false, restrict_device) };
 
         let mut right_clicked_down = false;
         if !st.right_pressed && hovering_panel && right_down_raw {
@@ -409,13 +464,15 @@ impl VrInputManager {
             st.middle_pressed = false;
         }
 
-        let mut toggle_keyboard_down = false;
-        if !st.kb_pressed && hovering_panel && kb_down_raw {
-            st.kb_pressed = true;
-            toggle_keyboard_down = true;
-        } else if st.kb_pressed && !kb_down_raw {
-            st.kb_pressed = false;
+        let (toggle_keyboard_down, mut toggle_panel_down) =
+            st.step_keyboard_button(kb_down_raw, hovering_panel, Instant::now());
+
+        if panel_action_raw && !st.panel_action_pressed {
+            toggle_panel_down = true;
         }
+        st.panel_action_pressed = panel_action_raw;
+        let toggle_all_down = all_action_raw && !st.all_action_pressed;
+        st.all_action_pressed = all_action_raw;
 
         PointerInputFrame {
             clicked_down,
@@ -424,6 +481,8 @@ impl VrInputManager {
             right_clicked_down,
             middle_clicked_down,
             toggle_keyboard_down,
+            toggle_panel_down,
+            toggle_all_down,
             stick_y,
             grip_pressed: st.grip_pressed,
             grip_just_pressed,
@@ -572,4 +631,50 @@ unsafe fn get_input_source(
         bail!("GetInputSourceHandle({path}) failed (code {err})");
     }
     Ok(handle)
+}
+
+#[cfg(test)]
+mod keyboard_button_tests {
+    use super::*;
+
+    fn at(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn short_press_over_a_panel_toggles_the_keyboard_on_release() {
+        let mut st = HandInputState::default();
+        let t0 = Instant::now();
+        assert_eq!(st.step_keyboard_button(true, true, t0), (false, false));
+        assert!(st.kb_capturing);
+        assert_eq!(st.step_keyboard_button(true, true, at(t0, 200)), (false, false));
+        assert_eq!(st.step_keyboard_button(false, false, at(t0, 250)), (true, false));
+        assert!(!st.kb_capturing);
+    }
+
+    #[test]
+    fn holding_toggles_the_panel_once_and_not_the_keyboard() {
+        let mut st = HandInputState::default();
+        let t0 = Instant::now();
+        st.step_keyboard_button(true, true, t0);
+        assert_eq!(st.step_keyboard_button(true, true, at(t0, 599)), (false, false));
+        assert_eq!(st.step_keyboard_button(true, true, at(t0, 600)), (false, true));
+        assert_eq!(st.step_keyboard_button(true, true, at(t0, 900)), (false, false));
+        assert_eq!(st.step_keyboard_button(false, true, at(t0, 950)), (false, false));
+    }
+
+    /// With the panel hidden there is nothing to point at: the hold must still work, and a
+    /// short press away from any panel must do nothing and stay with the game.
+    #[test]
+    fn away_from_panels_only_the_hold_does_something() {
+        let mut st = HandInputState::default();
+        let t0 = Instant::now();
+        st.step_keyboard_button(true, false, t0);
+        assert!(!st.kb_capturing);
+        assert_eq!(st.step_keyboard_button(false, false, at(t0, 100)), (false, false));
+
+        st.step_keyboard_button(true, false, at(t0, 1000));
+        assert_eq!(st.step_keyboard_button(true, false, at(t0, 1700)), (false, true));
+        assert_eq!(st.step_keyboard_button(false, false, at(t0, 1800)), (false, false));
+    }
 }

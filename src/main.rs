@@ -276,6 +276,10 @@ async fn main() -> Result<()> {
                     if let Ok(mut cfg) = cfg_cmd.lock() {
                         cfg.wrist.position_offset = new_wrist.position_offset;
                         cfg.wrist.rotation_offset = new_wrist.rotation_offset;
+                        cfg.wrist.head_position_offset = new_wrist.head_position_offset;
+                        cfg.wrist.head_rotation_offset = new_wrist.head_rotation_offset;
+                        cfg.wrist.world_position = new_wrist.world_position;
+                        cfg.wrist.world_rotation = new_wrist.world_rotation;
                         cfg.wrist.width_meters = new_wrist.width_meters;
                         publish_settings_to_store(&store_cmd, &cfg);
                         if let Ok(sup) = sup_cmd.lock() {
@@ -823,7 +827,9 @@ fn handle_system_command(
     } else if cmd == "toggle_hand" {
         cfg.wrist.hand = match cfg.wrist.hand {
             WristHand::Left => WristHand::Right,
-            WristHand::Right => WristHand::Left,
+            WristHand::Right => WristHand::Head,
+            WristHand::Head => WristHand::World,
+            WristHand::World => WristHand::Left,
         };
         wrist_changed = true;
     } else if cmd == "toggle_preset" {
@@ -1011,6 +1017,8 @@ fn publish_settings_to_store(store: &WidgetStateStore, cfg: &AppConfig) {
         Value::String(match cfg.wrist.hand {
             WristHand::Left => "LEFT".into(),
             WristHand::Right => "RIGHT".into(),
+            WristHand::Head => "HEAD".into(),
+            WristHand::World => "WORLD".into(),
         }),
     );
     map.insert(

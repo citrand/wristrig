@@ -47,6 +47,16 @@
       "type": "boolean"
     },
     {
+      "name": "/actions/main/in/toggle_panel",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/main/in/toggle_all",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
       "name": "/actions/trigger/in/trigger_capture",
       "type": "vector1"
     },
@@ -118,7 +128,9 @@
       "/actions/main/in/grip_pull": "Grab & Move Panel (Grip)",
       "/actions/main/in/right_click": "Desktop Right Click (B / Y)",
       "/actions/main/in/middle_click": "Desktop Middle Click (A)",
-      "/actions/main/in/toggle_keyboard": "Toggle Keyboard (X)",
+      "/actions/main/in/toggle_keyboard": "Toggle Keyboard (X) / Hold: Hide Main Panel",
+      "/actions/main/in/toggle_panel": "Hide / Show Main Panel",
+      "/actions/main/in/toggle_all": "Hide / Show Everything",
       "/actions/trigger/in/trigger_capture": "Capture Trigger Over Panel",
       "/actions/trigger/in/trigger_click_capture": "Block Trigger Click Over Panel",
       "/actions/stick/in/stick_capture": "Capture Stick Over Panel",

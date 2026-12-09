@@ -248,12 +248,23 @@ fn default_span_one() -> usize {
     1
 }
 
-/// Target controller hand for wrist attachment.
+/// What the main panel is mounted on: a controller, the headset, or a spot in the play space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WristHand {
     Left,
     Right,
+    /// Follows the headset, in front of the face.
+    Head,
+    /// Stays where it was put in the play space.
+    World,
+}
+
+impl WristHand {
+    /// Whether the panel rides on a controller (and so shows when the wrist is raised).
+    pub fn is_controller(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
 }
 
 impl Default for WristHand {
@@ -287,6 +298,16 @@ pub struct WristConfig {
     pub position_offset: [f32; 3],
     #[serde(default = "default_rotation_offset")]
     pub rotation_offset: [f32; 3],
+    /// Offset from the default spot in front of the face while `hand` is `head`.
+    #[serde(default)]
+    pub head_position_offset: [f32; 3],
+    #[serde(default)]
+    pub head_rotation_offset: [f32; 3],
+    /// Pose in the play space while `hand` is `world`. Unset until the panel is first placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_position: Option<[f32; 3]>,
+    #[serde(default)]
+    pub world_rotation: [f32; 3],
     #[serde(default = "default_width_meters")]
     pub width_meters: f32,
     #[serde(default = "default_opacity")]
@@ -306,6 +327,10 @@ impl Default for WristConfig {
             preset: WristPreset::BackOfWrist,
             position_offset: default_position_offset(),
             rotation_offset: default_rotation_offset(),
+            head_position_offset: [0.0; 3],
+            head_rotation_offset: [0.0; 3],
+            world_position: None,
+            world_rotation: [0.0; 3],
             width_meters: default_width_meters(),
             opacity: default_opacity(),
             curvature: default_curvature(),

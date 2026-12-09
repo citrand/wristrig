@@ -12,6 +12,8 @@ Instead of mimicking a physical wristwatch bezel, WristRig treats the space arou
   - Attach to the `left` or `right` hand with ergonomic presets (`back_of_wrist`, `inner_wrist`) plus fine-grained `position_offset` and `rotation_offset`.
   - Configurable overlay `curvature` and transparent RGBA rendering.
   - Gaze-to-wrist hysteresis (`show_angle_deg` / `hide_angle_deg`) with smooth fade transitions to prevent flickering, and low-power behavior when hidden.
+  - The panel can also be mounted on the `head` (follows the headset) or in the `world` (stays where you put it); there it is always shown. Grab it with the grip to place it; each mount keeps its own placement.
+  - Hold the keyboard button (X on most controllers) to hide or show the main panel. "Hide / Show Main Panel" and "Hide / Show Everything" are also separate actions you can bind in SteamVR.
 - **Customizable Declarative Skin Switching (Native 2D)**
   - Ultra-lightweight native rendering (`tiny-skia` + `ab_glyph`, ~10–20 MB RAM, zero WebView/Chromium overhead) uploaded to a single persistent Direct3D 11 texture (`SetOverlayTexture` + `IsPremultiplied`).
   - Skins live under `skins/<skin-name>/skin.json` and declaratively define layout elements (`card`, `text`, `bar`, `button`, `list`), states (`compact`, `expanded`, etc.), color themes, and `{widget_id.key}` data bindings with live hot reload.

@@ -1,7 +1,7 @@
 {
   "settings.language": "Language",
   "settings.theme": "Theme",
-  "settings.hand": "Hand",
+  "settings.hand": "Mount On",
   "settings.opacity": "Opacity",
   "settings.popup_alerts": "Popup Alerts",
   "settings.alert_position": "Alert Position",
@@ -14,6 +14,8 @@
   "val.auto": "AUTO",
   "val.left": "LEFT",
   "val.right": "RIGHT",
+  "val.head": "HEAD",
+  "val.world": "WORLD",
   "val.on": "ON",
   "val.off": "OFF",
   "val.registered": "REGISTERED",

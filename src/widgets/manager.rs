@@ -652,10 +652,12 @@ impl ManagedWidgetSupervisor {
             },
             UnifiedSettingItem {
                 section: "DISPLAY".into(),
-                label: i18n.t("settings.hand", "Hand"),
+                label: i18n.t("settings.hand", "Mount On"),
                 value: match app_cfg.wrist.hand {
                     crate::config::WristHand::Left => i18n.t("val.left", "LEFT"),
                     crate::config::WristHand::Right => i18n.t("val.right", "RIGHT"),
+                    crate::config::WristHand::Head => i18n.t("val.head", "HEAD"),
+                    crate::config::WristHand::World => i18n.t("val.world", "WORLD"),
                 },
                 control: "cycle".into(),
                 action_cmd: Some("sys:toggle_hand".into()),

@@ -1,6 +1,6 @@
 [package]
 name = "wristrig"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 license = "MIT"
 description = "SteamVR wrist-mounted modular overlay and skinnable launcher"
@@ -12,6 +12,7 @@ anyhow = "1"
 chrono = "0.4"
 enigo = "0.6"
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 libloading = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rosc = "0.11"

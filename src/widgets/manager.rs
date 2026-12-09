@@ -659,8 +659,41 @@ impl ManagedWidgetSupervisor {
                     crate::config::WristHand::Head => i18n.t("val.head", "HEAD"),
                     crate::config::WristHand::World => i18n.t("val.world", "WORLD"),
                 },
-                control: "cycle".into(),
+                control: "select".into(),
                 action_cmd: Some("sys:toggle_hand".into()),
+                dec_cmd: None,
+                inc_cmd: None,
+                options: vec![
+                    i18n.t("val.left", "LEFT"),
+                    i18n.t("val.right", "RIGHT"),
+                    i18n.t("val.head", "HEAD"),
+                    i18n.t("val.world", "WORLD"),
+                ],
+                select_cmd_prefix: Some("sys:select_hand:".into()),
+            },
+            UnifiedSettingItem {
+                section: "DISPLAY".into(),
+                label: i18n.t("settings.date_format", "Date Format"),
+                value: crate::datefmt::FORMATS
+                    .iter()
+                    .find(|(id, _)| app_cfg.date_format.eq_ignore_ascii_case(id))
+                    .map(|(_, sample)| sample.to_string())
+                    .unwrap_or_else(|| i18n.t("val.date_auto", "AUTO (LANGUAGE)")),
+                control: "select".into(),
+                action_cmd: None,
+                dec_cmd: None,
+                inc_cmd: None,
+                options: std::iter::once(i18n.t("val.date_auto", "AUTO (LANGUAGE)"))
+                    .chain(crate::datefmt::FORMATS.iter().map(|(_, sample)| sample.to_string()))
+                    .collect(),
+                select_cmd_prefix: Some("sys:select_date_format:".into()),
+            },
+            UnifiedSettingItem {
+                section: "DISPLAY".into(),
+                label: i18n.t("settings.theme_date", "Theme Date Style"),
+                value: if app_cfg.theme_date_format { i18n.t("val.on", "ON") } else { i18n.t("val.off", "OFF") },
+                control: "toggle".into(),
+                action_cmd: Some("sys:toggle_theme_date".into()),
                 dec_cmd: None,
                 inc_cmd: None,
                 options: Vec::new(),

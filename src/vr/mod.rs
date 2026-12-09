@@ -640,9 +640,28 @@ pub fn spawn_vr_runtime(
                     let mut time_map = Map::new();
                     time_map.insert("hhmm".into(), Value::String(local_now.format("%H:%M").to_string()));
                     time_map.insert("seconds".into(), Value::String(local_now.format(":%S").to_string()));
+                    // `time.date`: the user's format, unless the theme fixes one and is allowed to.
+                    let user_format = store
+                        .get_value("settings.date_format")
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "en".to_string());
+                    let theme_allowed = store
+                        .get_value("settings.theme_date_format")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let today = local_now.date_naive();
+                    let date_format = match renderer.theme_date_format() {
+                        Some(fixed) if theme_allowed => fixed.to_string(),
+                        _ => user_format.clone(),
+                    };
                     time_map.insert(
                         "date".into(),
-                        Value::String(local_now.format("%a %b %d").to_string().to_uppercase()),
+                        Value::String(crate::datefmt::format_date(&date_format, today)),
+                    );
+                    // Always available, whatever the theme says.
+                    time_map.insert(
+                        "date_user".into(),
+                        Value::String(crate::datefmt::format_date(&user_format, today)),
                     );
                     store.set_many("time", time_map);
 

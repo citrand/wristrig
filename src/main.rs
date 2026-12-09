@@ -5,6 +5,7 @@ mod actions;
 mod catalog;
 mod compat;
 mod config;
+mod datefmt;
 mod events;
 mod i18n;
 mod netbind;
@@ -281,6 +282,8 @@ async fn main() -> Result<()> {
                         cfg.wrist.world_position = new_wrist.world_position;
                         cfg.wrist.world_rotation = new_wrist.world_rotation;
                         cfg.wrist.width_meters = new_wrist.width_meters;
+                        cfg.wrist.head_width_meters = new_wrist.head_width_meters;
+                        cfg.wrist.world_width_meters = new_wrist.world_width_meters;
                         publish_settings_to_store(&store_cmd, &cfg);
                         if let Ok(sup) = sup_cmd.lock() {
                             sync_widget_registry(&store_cmd, &sup, &cfg, &locales_cmd);
@@ -432,6 +435,20 @@ fn handle_system_command(
         set_debug_console_enabled(cfg.debug_console);
         misc_changed = true;
         info!(enabled = cfg.debug_console, "toggled debug console logging");
+    } else if let Some(choice) = cmd.strip_prefix("select_date_format:") {
+        // The dropdown sends the sample it shows; anything else (the "auto" label) means auto.
+        let id = crate::datefmt::FORMATS
+            .iter()
+            .find(|(id, sample)| choice == *sample || choice.eq_ignore_ascii_case(id))
+            .map(|(id, _)| *id)
+            .unwrap_or("auto");
+        if cfg.date_format != id {
+            cfg.date_format = id.to_string();
+            misc_changed = true;
+        }
+    } else if cmd == "toggle_theme_date" {
+        cfg.theme_date_format = !cfg.theme_date_format;
+        misc_changed = true;
     } else if cmd == "toggle_update_check" {
         cfg.updates.check_on_startup = !cfg.updates.check_on_startup;
         misc_changed = true;
@@ -832,6 +849,26 @@ fn handle_system_command(
             WristHand::World => WristHand::Left,
         };
         wrist_changed = true;
+    } else if let Some(choice) = cmd.strip_prefix("select_hand:") {
+        // The dropdown sends the label it shows, so accept the translated names as well as the ids.
+        let i18n = crate::i18n::I18n::load(locales_root, &cfg.language);
+        let picked = [
+            (WristHand::Left, "left", "val.left", "LEFT"),
+            (WristHand::Right, "right", "val.right", "RIGHT"),
+            (WristHand::Head, "head", "val.head", "HEAD"),
+            (WristHand::World, "world", "val.world", "WORLD"),
+        ]
+        .into_iter()
+        .find(|(_, id, key, fallback)| {
+            choice.eq_ignore_ascii_case(id) || choice == i18n.t(key, fallback)
+        });
+        if let Some((hand, id, _, _)) = picked {
+            if cfg.wrist.hand != hand {
+                cfg.wrist.hand = hand;
+                wrist_changed = true;
+                info!(mount = id, "selected panel mount via sys:select_hand");
+            }
+        }
     } else if cmd == "toggle_preset" {
         cfg.wrist.preset = match cfg.wrist.preset {
             WristPreset::BackOfWrist => WristPreset::InnerWrist,
@@ -1041,8 +1078,14 @@ fn publish_settings_to_store(store: &WidgetStateStore, cfg: &AppConfig) {
     );
     map.insert(
         "width_cm".into(),
-        Value::String(format!("{:.1}cm", cfg.wrist.width_meters * 100.0)),
+        Value::String(format!("{:.1}cm", cfg.wrist.mount_width() * 100.0)),
     );
+    let language = crate::i18n::resolve_language(&cfg.language);
+    map.insert(
+        "date_format".into(),
+        Value::String(crate::datefmt::resolve_setting(&cfg.date_format, &language).to_string()),
+    );
+    map.insert("theme_date_format".into(), Value::Bool(cfg.theme_date_format));
     map.insert("theme".into(), Value::String(cfg.skin.active.clone()));
     map.insert("skin".into(), Value::String(cfg.skin.active.clone()));
     store.set_many("settings", map);

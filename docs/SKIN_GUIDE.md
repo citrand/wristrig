@@ -91,6 +91,16 @@ The user's **Background Opacity** setting (Settings → Display) thins the panel
 - Text, icons, rings, buttons and everything else are never thinned by the setting. To make a button or tile see-through, give it a translucent colour in the theme (`#RRGGBBAA`).
 - The setting multiplies the theme's own alpha, so a glass theme stays glass and gets lighter from there. `0%` removes the background entirely.
 
+### Pictures
+- `image.src` is a PNG or JPEG inside the theme folder. Large photos are shrunk to 1280 px on the long side when loaded.
+- `fit`: `"stretch"` (default, fills the box and distorts), `"cover"` (fills the box and crops, keeps proportions) or `"contain"` (whole picture inside the box).
+- **Picture folder**: when `src` names a folder (e.g. `"src": "photos"`), one `.png` / `.jpg` / `.jpeg` from it is shown, picked at random, and it cross-fades to another every `interval_secs` seconds (default `60`; `0` keeps the first pick). Users add their own pictures by dropping files into that folder; it is read again at every change. An empty or missing folder draws nothing.
+
+### Date Text
+- `{time.date}` shows the date in the format the user picked in Settings → Display → Date Format (`en` `WED DEC 09`, `dmy` `WED 09 DEC`, `ja` `12月9日(水)`, `ja_short` `12/9(水)`, `iso` `2026-12-09`; "auto" follows the language). Leave room: the formats differ in width.
+- A theme whose look depends on one format sets `"date_format"` at the top level of `theme.json` to one of those ids or to a `strftime` pattern (`"%d.%m.%Y"`; English names, upper-cased). `{time.date}` then uses it, unless the user turns **Theme Date Style** off.
+- `{time.date_user}` is always the user's format.
+
 ### Anchor, Animations, Icons & 4-Way Swipe
 - **`anchor`**: `"top"` (default — keeps the top edge fixed when height changes), `"bottom"`, or `"center"`.
 - **`animation`**:
@@ -169,7 +179,7 @@ Any node except `spacer` may also carry **`x`** and/or **`y`** (canvas pixels). 
 | `tabs` | Segmented tab bar: `items` (`[{ label, state, on_click }]`), `style` (`"pill"`/`"underline"`) |
 | `slider` | Interactive drag/click slider: `value_key`, `min`, `max`, `label`, `color`, `on_change` (supports `{value}`) |
 | `dropdown` | Standalone popup selector: `label`, `value_key`, `options` (or `items_key`), `on_select` (supports `{value}`, `{index}`) |
-| `icon` / `image` | `name`, `size`, `color` / `src` (theme-relative PNG), `opacity`, `backdrop` |
+| `icon` / `image` | `name`, `size`, `color` / `src` (theme-relative PNG or JPEG, or a folder of them), `opacity`, `backdrop`, `fit`, `interval_secs` |
 | `home_board` | Customizable drag-and-drop home screen grid (`columns`, `rows`, `gap`, `padding`, `header_height`, `title_size`, `edit_button_w/h`, `show_edit_button`) |
 | `favorites_bar` | Pinned app dock (`max_items`, `shape`, `gap`, `empty_text`) |
 | `widget_embed` | Inline app widget (`widget_id`, `variant`, `empty_text`) |

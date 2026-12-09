@@ -360,7 +360,7 @@ impl OpenVrOverlayBackend {
     fn configure_overlay(&mut self) -> Result<()> {
         unsafe {
             let ov = &*self.client.overlay;
-            let _ = (ov.SetOverlayWidthInMeters)(self.handle, self.config.width_meters.clamp(0.06, 0.5));
+            let _ = (ov.SetOverlayWidthInMeters)(self.handle, self.config.mount_width());
             let _ = (ov.SetOverlayCurvature)(self.handle, self.config.curvature.clamp(0.0, 1.0));
             let _ = (ov.SetOverlaySortOrder)(self.handle, 10);
             // Keep InputMethod = None so SteamVR's built-in laser never triggers AFK in VRChat.
@@ -391,7 +391,7 @@ impl OpenVrOverlayBackend {
     }
 
     fn current_anchor_delta_y(&self) -> f32 {
-        let width_m = self.config.width_meters.clamp(0.06, 0.5);
+        let width_m = self.config.mount_width();
         let height_m = width_m * (self.active_content_height as f32 / self.canvas_width.max(1) as f32);
         let base_h = self.anchor_base_height_m.unwrap_or(height_m);
         match self.anchor {
@@ -408,7 +408,7 @@ impl OpenVrOverlayBackend {
             self.active_content_height = clamped;
             self.apply_texture_bounds();
 
-            let width_m = self.config.width_meters.clamp(0.06, 0.5);
+            let width_m = self.config.mount_width();
             let height_m = width_m * (clamped as f32 / self.canvas_width.max(1) as f32);
             let base_h = *self.anchor_base_height_m.get_or_insert(height_m);
 
@@ -496,13 +496,13 @@ impl OpenVrOverlayBackend {
 
         unsafe {
             let ov = &*self.client.overlay;
-            let _ = (ov.SetOverlayWidthInMeters)(self.handle, self.config.width_meters.clamp(0.06, 0.5));
+            let _ = (ov.SetOverlayWidthInMeters)(self.handle, self.config.mount_width());
             let _ = (ov.SetOverlayCurvature)(self.handle, self.config.curvature.clamp(0.0, 1.0));
         }
         info!(
             hand = ?self.config.hand,
             preset = ?self.config.preset,
-            width_meters = self.config.width_meters,
+            width_meters = self.config.mount_width(),
             pos = ?self.config.position_offset,
             rot = ?self.config.rotation_offset,
             "hot-reloaded wrist overlay transform"
@@ -1627,13 +1627,15 @@ impl OpenVrOverlayBackend {
                             self.push_main_transform();
                         }
                         if hand_inputs[h].stick_y.abs() > 0.12 {
-                            self.config.width_meters =
-                                (self.config.width_meters + hand_inputs[h].stick_y * dt_secs * 0.14)
-                                    .clamp(0.08, 0.30);
+                            // Resize relative to the current size so a large panel in the room
+                            // changes as quickly as a small one on the wrist.
+                            let width = self.config.mount_width();
+                            self.config
+                                .set_mount_width(width * (1.0 + hand_inputs[h].stick_y * dt_secs * 0.9));
                             unsafe {
                                 let _ = ((*self.client.overlay).SetOverlayWidthInMeters)(
                                     self.handle,
-                                    self.config.width_meters,
+                                    self.config.mount_width(),
                                 );
                             }
                         }
@@ -2053,10 +2055,14 @@ impl OpenVrOverlayBackend {
 
         if include_main && self.is_visible {
             if let Some(overlay_world) = overlay_world_opt {
-                let width_m = self.config.width_meters.clamp(0.06, 0.5);
-                // OpenVR always sizes the overlay quad from the full texture aspect ratio (canvas_height / canvas_width).
+                let width_m = self.config.mount_width();
+                // The main panel is cropped with texture bounds, and SteamVR sizes the quad from the
+                // cropped area: its height follows the content, not the whole canvas. (The anchor
+                // compensation in `set_content_height` relies on the same fact.) Using the canvas
+                // height here squeezed the pointer towards the centre whenever a theme's content
+                // was shorter than its canvas.
                 let height_m = width_m
-                    * (self.canvas_height as f32 / self.canvas_width.max(1) as f32);
+                    * (self.active_content_height as f32 / self.canvas_width.max(1) as f32);
                 if let Some((t, u, v, hit_world, normal)) = raycast_overlay_plane(
                     ptr_mat,
                     &overlay_world,

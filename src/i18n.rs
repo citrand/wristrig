@@ -13,14 +13,19 @@ pub struct I18n {
     strings: HashMap<String, String>,
 }
 
+/// The language code in effect for a configured value (`auto` or empty follows the OS).
+pub fn resolve_language(configured: &str) -> String {
+    if configured.eq_ignore_ascii_case("auto") || configured.trim().is_empty() {
+        detect_os_language()
+    } else {
+        configured.trim().to_ascii_lowercase()
+    }
+}
+
 impl I18n {
     /// Load `locales/en.json` as fallback and overlay `locales/<resolved>.json`.
     pub fn load(locales_root: &Path, configured: &str) -> Self {
-        let resolved = if configured.eq_ignore_ascii_case("auto") || configured.trim().is_empty() {
-            detect_os_language()
-        } else {
-            configured.trim().to_ascii_lowercase()
-        };
+        let resolved = resolve_language(configured);
 
         let mut strings = load_locale_map(&locales_root.join("en.json")).unwrap_or_default();
         if resolved != "en" {

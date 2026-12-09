@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::config::SkinConfig;
 use crate::config::WristConfig;
-use crate::skin::d2d::{scale_about, UiDrawCmd};
+use crate::skin::d2d::{scale_about, ImageFit, UiDrawCmd};
 use crate::skin::transition::{self, TransitionFrame};
 use crate::skin::surface::SurfaceReaderCache;
 use crate::skin::{BoxProps, FloatingWindowDef, SkinAnchor, SkinManifest, SkinNode, parse_hex_rgba};
@@ -123,6 +123,8 @@ pub struct NativeSkinRenderer {
     cascade: Option<(usize, f32)>,
     /// How solid card backgrounds are (the user's setting). Text and controls ignore it.
     backdrop_opacity: f32,
+    /// Picture folders shown by `image` nodes, keyed by folder.
+    slideshows: HashMap<std::path::PathBuf, Slideshow>,
     animated_height: f32,
     target_height: f32,
     hit_rects: Vec<HitRect>,
@@ -211,6 +213,7 @@ impl NativeSkinRenderer {
             outgoing: None,
             cascade: None,
             backdrop_opacity: 1.0,
+            slideshows: HashMap::new(),
             animated_height: 0.0,
             target_height: 0.0,
             hit_rects: Vec::new(),
@@ -304,6 +307,11 @@ impl NativeSkinRenderer {
         self.dirty = true;
     }
 
+    /// Date format the active theme fixes for itself, if any.
+    pub fn theme_date_format(&self) -> Option<&str> {
+        self.manifest.date_format.as_deref()
+    }
+
     pub fn widget_embeds(&self) -> &HashMap<(String, String), SkinNode> {
         &self.widget_embeds
     }
@@ -350,6 +358,7 @@ impl NativeSkinRenderer {
         self.state_fade = 0.0;
         self.trans_effect = "fade".to_string();
         self.outgoing = None;
+        self.slideshows.clear();
         self.dirty = true;
         warn_unknown_effects(&self.manifest);
         info!(skin = %self.manifest.id, "hot-reloaded Flexbox skin.json");
@@ -511,6 +520,29 @@ impl NativeSkinRenderer {
                 }
             }
             self.dirty = true;
+        }
+
+        // Picture folders: cross-fade to the next picture when its time is up.
+        let now = std::time::Instant::now();
+        for (dir, show) in self.slideshows.iter_mut() {
+            if show.fade < 1.0 {
+                show.fade = (show.fade + dt_secs / SLIDESHOW_FADE_SECS).min(1.0);
+                if show.fade >= 1.0 {
+                    show.previous = None;
+                }
+                self.dirty = true;
+            }
+            if show.interval_secs > 0.0 && now >= show.next_at {
+                show.next_at = now + std::time::Duration::from_secs_f32(show.interval_secs);
+                // Listing the folder again picks up pictures the user dropped in meanwhile.
+                let next = pick_picture(dir, show.current.as_deref());
+                if next.is_some() && next != show.current {
+                    show.previous = show.current.take();
+                    show.current = next;
+                    show.fade = 0.0;
+                    self.dirty = true;
+                }
+            }
         }
 
         let hover_secs = (self.manifest.animation.hover_ms as f32 / 1000.0).max(0.0);
@@ -3100,6 +3132,8 @@ impl NativeSkinRenderer {
                 src,
                 opacity: img_op,
                 backdrop,
+                fit,
+                interval_secs,
                 ..
             } => {
                 let opacity = if *backdrop { opacity * self.backdrop_opacity } else { opacity };
@@ -3112,14 +3146,40 @@ impl NativeSkinRenderer {
                     } else {
                         p.to_path_buf()
                     };
-                    if resolved.is_file() {
+                    let fit = ImageFit::parse(fit.as_deref().unwrap_or("stretch"));
+                    let alpha = opacity * img_op.clamp(0.0, 1.0);
+                    // (picture, opacity) pairs to draw, back to front.
+                    let mut layers: Vec<(std::path::PathBuf, f32)> = Vec::new();
+                    if resolved.is_dir() {
+                        let interval = interval_secs.unwrap_or(60.0).max(0.0);
+                        let show = self.slideshows.entry(resolved.clone()).or_insert_with(|| Slideshow {
+                            current: pick_picture(&resolved, None),
+                            previous: None,
+                            fade: 1.0,
+                            interval_secs: interval,
+                            next_at: std::time::Instant::now()
+                                + std::time::Duration::from_secs_f32(interval.max(1.0)),
+                        });
+                        show.interval_secs = interval;
+                        if let Some(prev) = &show.previous {
+                            layers.push((prev.clone(), alpha));
+                        }
+                        if let Some(cur) = &show.current {
+                            let fade = if show.previous.is_some() { transition::ease("in_out", show.fade) } else { 1.0 };
+                            layers.push((cur.clone(), alpha * fade));
+                        }
+                    } else if resolved.is_file() {
+                        layers.push((resolved, alpha));
+                    }
+                    for (path, layer_alpha) in layers {
                         self.draw_cmds.push(UiDrawCmd::Image {
-                            path: resolved.to_string_lossy().to_string(),
+                            path: path.to_string_lossy().to_string(),
                             x,
                             y,
                             w,
                             h,
-                            opacity: opacity * img_op.clamp(0.0, 1.0),
+                            opacity: layer_alpha,
+                            fit,
                         });
                     }
                 }
@@ -4890,6 +4950,7 @@ impl NativeSkinRenderer {
                         w: size,
                         h: size,
                         opacity,
+                        fit: ImageFit::Stretch,
                     });
                 }
                 return;
@@ -4920,6 +4981,7 @@ impl NativeSkinRenderer {
                         w: size,
                         h: size,
                         opacity,
+                        fit: ImageFit::Stretch,
                     });
                 }
                 return;
@@ -4936,6 +4998,7 @@ impl NativeSkinRenderer {
                     w: size,
                     h: size,
                     opacity,
+                    fit: ImageFit::Stretch,
                 });
             }
             return;
@@ -5216,6 +5279,52 @@ fn apply_align_justify(s: &mut Style, align: Option<&str>, justify: Option<&str>
         Some("around") | Some("space_around") => Some(JustifyContent::SpaceAround),
         _ => None,
     };
+}
+
+/// Seconds one picture of a folder takes to fade into the next.
+const SLIDESHOW_FADE_SECS: f32 = 0.8;
+
+/// State of one picture folder shown by an `image` node.
+struct Slideshow {
+    current: Option<std::path::PathBuf>,
+    /// Picture being faded out from under `current`.
+    previous: Option<std::path::PathBuf>,
+    fade: f32,
+    interval_secs: f32,
+    next_at: std::time::Instant,
+}
+
+/// Pick a picture (`.png`, `.jpg`, `.jpeg`) from `dir` at random, avoiding `avoid` when there
+/// is any other choice.
+fn pick_picture(dir: &std::path::Path, avoid: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let mut pictures: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+        })
+        .collect();
+    pictures.sort();
+    if pictures.len() > 1 {
+        if let Some(avoid) = avoid {
+            pictures.retain(|path| path != avoid);
+        }
+    }
+    if pictures.is_empty() {
+        return None;
+    }
+    // Nothing here needs real randomness; the clock is varied enough between picks.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mixed = (seed ^ (seed >> 17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    Some(pictures.swap_remove((mixed >> 32) as usize % pictures.len()))
 }
 
 /// A misspelt effect name silently plays as a fade; say so once when the theme loads.
@@ -6302,5 +6411,90 @@ mod backdrop_opacity_tests {
         let (root, _, text) = alphas(&mut r, &store);
         assert_eq!(root, 0, "background can be removed entirely");
         assert_eq!(text, text_full);
+    }
+}
+
+#[cfg(test)]
+mod slideshow_tests {
+    use super::*;
+
+    fn picture_dir(names: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wristrig-slides-{}-{}",
+            std::process::id(),
+            names.len()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("photos")).unwrap();
+        for name in names {
+            image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]))
+                .save(dir.join("photos").join(name))
+                .unwrap();
+        }
+        std::fs::write(dir.join("photos").join("notes.txt"), "not a picture").unwrap();
+        dir
+    }
+
+    fn renderer_for(dir: &std::path::Path, interval: f32) -> (NativeSkinRenderer, WidgetStateStore) {
+        let manifest: SkinManifest = serde_json::from_str(&format!(
+            r##"{{
+              "schema_version": 3, "id": "ss", "name": "Ss", "version": "1.0.0",
+              "canvas": {{ "width": 200, "height": 200 }},
+              "colors": {{ "sky": {{ "label": "Sky", "accent": "#38bdf8" }} }},
+              "root": {{ "type": "col", "w": 200, "h": 200, "children": [
+                {{ "type": "image", "w": 200, "h": 200, "src": "photos", "fit": "cover", "interval_secs": {interval} }}
+              ] }},
+              "states": {{}}
+            }}"##
+        ))
+        .expect("manifest");
+        let mut r = NativeSkinRenderer::new(manifest, &SkinConfig::default()).expect("renderer");
+        r.set_theme_dir(dir.to_path_buf());
+        (r, WidgetStateStore::new())
+    }
+
+    fn drawn(r: &mut NativeSkinRenderer, store: &WidgetStateStore) -> Vec<(String, f32)> {
+        r.render_gpu_commands(store)
+            .2
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCmd::Image { path, opacity, fit, .. } => {
+                    assert_eq!(*fit, ImageFit::Cover);
+                    Some((path.clone(), *opacity))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folder_shows_one_picture_and_moves_to_another_when_its_time_is_up() {
+        let dir = picture_dir(&["a.png", "b.jpg", "c.JPEG"]);
+        let (mut r, store) = renderer_for(&dir, 0.05);
+        let first = drawn(&mut r, &store);
+        assert_eq!(first.len(), 1, "one picture at a time: {first:?}");
+        assert!(!first[0].0.ends_with("notes.txt"));
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        r.tick_animations(0.1);
+        let fading = drawn(&mut r, &store);
+        assert_eq!(fading.len(), 2, "old picture under the new one while fading: {fading:?}");
+        assert_eq!(fading[0].0, first[0].0);
+        assert_ne!(fading[1].0, first[0].0, "never the same picture twice in a row");
+        assert!(fading[1].1 < fading[0].1);
+
+        r.tick_animations(2.0);
+        let settled = drawn(&mut r, &store);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].0, fading[1].0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_or_missing_folder_draws_nothing() {
+        let dir = picture_dir(&[]);
+        let (mut r, store) = renderer_for(&dir, 60.0);
+        assert!(drawn(&mut r, &store).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

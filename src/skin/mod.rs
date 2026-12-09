@@ -308,6 +308,11 @@ pub struct SkinManifest {
     /// Default frame style used when Widgets open with `"presentation": "floating"`.
     #[serde(default)]
     pub floating_frame: FloatingFrameStyle,
+    /// Date format this theme is designed around: a `datefmt` id (`en`, `dmy`, `ja`, `ja_short`,
+    /// `iso`) or a `strftime` pattern. It wins over the user's choice unless they turn
+    /// "Theme Date Style" off. Unset: `time.date` simply follows the user's setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_format: Option<String>,
     #[serde(default = "default_state_name")]
     pub default_state: String,
     #[serde(default = "default_theme_key", rename = "default_color", alias = "default_theme")]
@@ -663,11 +668,18 @@ pub enum SkinNode {
         #[serde(default)]
         color: Option<String>,
     },
-    /// Theme-relative PNG image primitive (`src` resolved under the active theme folder).
+    /// Picture (`src` resolved under the active theme folder): a PNG or JPEG file, or a folder
+    /// of them to show one at random and change it every `interval_secs`.
     Image {
         #[serde(flatten)]
         box_props: BoxProps,
         src: String,
+        /// `"stretch"` (default), `"cover"` (fill and crop) or `"contain"` (fit inside).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit: Option<String>,
+        /// For a folder `src`: seconds between pictures (default 60). `0` keeps the first pick.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_secs: Option<f32>,
         #[serde(default = "default_image_opacity")]
         opacity: f32,
         /// The picture is part of the panel background: the user's background opacity setting

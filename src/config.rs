@@ -15,6 +15,13 @@ pub struct AppConfig {
     /// When true, opens a debug console window and outputs tracing logs.
     #[serde(default)]
     pub debug_console: bool,
+    /// How themes show the date: `auto` (follows the language) or a format id from
+    /// `datefmt::FORMATS` (`en`, `dmy`, `ja`, `ja_short`, `iso`).
+    #[serde(default = "default_date_format")]
+    pub date_format: String,
+    /// Let a theme that fixes its own date format keep it. Off: the setting above always wins.
+    #[serde(default = "default_true_flag")]
+    pub theme_date_format: bool,
     #[serde(default, rename = "theme", alias = "skin")]
     pub skin: SkinConfig,
     #[serde(default)]
@@ -36,6 +43,8 @@ impl Default for AppConfig {
         Self {
             language: default_language(),
             debug_console: false,
+            date_format: default_date_format(),
+            theme_date_format: true,
             skin: SkinConfig::default(),
             wrist: WristConfig::default(),
             widgets: WidgetHostConfig::default(),
@@ -308,8 +317,15 @@ pub struct WristConfig {
     pub world_position: Option<[f32; 3]>,
     #[serde(default)]
     pub world_rotation: [f32; 3],
+    /// Panel width while it is on a wrist (`hand` is `left` or `right`).
     #[serde(default = "default_width_meters")]
     pub width_meters: f32,
+    /// Panel width while `hand` is `head`.
+    #[serde(default = "default_head_width_meters")]
+    pub head_width_meters: f32,
+    /// Panel width while `hand` is `world`.
+    #[serde(default = "default_world_width_meters")]
+    pub world_width_meters: f32,
     /// How solid panel backgrounds are (0..1). Text, icons and controls are always drawn solid.
     #[serde(default = "default_opacity")]
     pub opacity: f32,
@@ -319,6 +335,39 @@ pub struct WristConfig {
     pub show_angle_deg: f32,
     #[serde(default = "default_hide_angle_deg")]
     pub hide_angle_deg: f32,
+}
+
+impl WristConfig {
+    /// Smallest and largest panel width (metres) that makes sense for the current mount.
+    pub fn mount_width_range(&self) -> (f32, f32) {
+        match self.hand {
+            WristHand::Left | WristHand::Right => (0.08, 0.30),
+            WristHand::Head => (0.10, 0.80),
+            WristHand::World => (0.10, 2.00),
+        }
+    }
+
+    /// Panel width for the current mount. Each mount keeps its own size.
+    pub fn mount_width(&self) -> f32 {
+        let (min, max) = self.mount_width_range();
+        match self.hand {
+            WristHand::Left | WristHand::Right => self.width_meters,
+            WristHand::Head => self.head_width_meters,
+            WristHand::World => self.world_width_meters,
+        }
+        .clamp(min, max)
+    }
+
+    /// Store a panel width for the current mount only.
+    pub fn set_mount_width(&mut self, width_meters: f32) {
+        let (min, max) = self.mount_width_range();
+        let width = width_meters.clamp(min, max);
+        match self.hand {
+            WristHand::Left | WristHand::Right => self.width_meters = width,
+            WristHand::Head => self.head_width_meters = width,
+            WristHand::World => self.world_width_meters = width,
+        }
+    }
 }
 
 impl Default for WristConfig {
@@ -333,6 +382,8 @@ impl Default for WristConfig {
             world_position: None,
             world_rotation: [0.0; 3],
             width_meters: default_width_meters(),
+            head_width_meters: default_head_width_meters(),
+            world_width_meters: default_world_width_meters(),
             opacity: default_opacity(),
             curvature: default_curvature(),
             show_angle_deg: default_show_angle_deg(),
@@ -462,6 +513,22 @@ fn default_rotation_offset() -> [f32; 3] {
 
 fn default_width_meters() -> f32 {
     0.14
+}
+
+fn default_date_format() -> String {
+    "auto".to_string()
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_head_width_meters() -> f32 {
+    0.30
+}
+
+fn default_world_width_meters() -> f32 {
+    0.45
 }
 
 fn default_opacity() -> f32 {

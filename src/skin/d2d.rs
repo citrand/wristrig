@@ -60,6 +60,7 @@ pub enum UiDrawCmd {
         w: f32,
         h: f32,
         opacity: f32,
+        fit: ImageFit,
     },
     Ring {
         cx: f32,
@@ -94,6 +95,76 @@ pub enum UiDrawCmd {
         h: f32,
     },
     PopClip,
+}
+
+/// How a picture is placed in its box when their proportions differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFit {
+    /// Fill the box exactly, distorting the picture (the original behaviour).
+    #[default]
+    Stretch,
+    /// Fill the box and crop what does not fit, keeping proportions.
+    Cover,
+    /// Show the whole picture inside the box, keeping proportions.
+    Contain,
+}
+
+impl ImageFit {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "cover" => Self::Cover,
+            "contain" => Self::Contain,
+            _ => Self::Stretch,
+        }
+    }
+}
+
+/// Source rectangle (in picture pixels) and destination rectangle (in canvas pixels), each as
+/// `[left, top, right, bottom]`, for drawing a `bw` x `bh` picture into the box `(x, y, w, h)`.
+pub fn fit_rects(fit: ImageFit, bw: f32, bh: f32, x: f32, y: f32, w: f32, h: f32) -> ([f32; 4], [f32; 4]) {
+    let whole = [0.0, 0.0, bw, bh];
+    let boxed = [x, y, x + w, y + h];
+    if bw <= 0.0 || bh <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return (whole, boxed);
+    }
+    match fit {
+        ImageFit::Stretch => (whole, boxed),
+        ImageFit::Cover => {
+            // Crop the picture to the box's proportions, centred.
+            let box_aspect = w / h;
+            let (sw, sh) = if bw / bh > box_aspect { (bh * box_aspect, bh) } else { (bw, bw / box_aspect) };
+            let (sx, sy) = ((bw - sw) * 0.5, (bh - sh) * 0.5);
+            ([sx, sy, sx + sw, sy + sh], boxed)
+        }
+        ImageFit::Contain => {
+            let scale = (w / bw).min(h / bh);
+            let (dw, dh) = (bw * scale, bh * scale);
+            let (dx, dy) = (x + (w - dw) * 0.5, y + (h - dh) * 0.5);
+            (whole, [dx, dy, dx + dw, dy + dh])
+        }
+    }
+}
+
+/// Decode a PNG or JPEG into premultiplied BGRA, shrunk so neither side exceeds `max_side`
+/// (photos straight from a camera would otherwise take hundreds of MB of GPU memory).
+pub fn load_picture_bgra(path: &str, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let decoded = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let decoded = if decoded.width().max(decoded.height()) > max_side {
+        decoded.thumbnail(max_side, max_side)
+    } else {
+        decoded
+    };
+    let rgba = decoded.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    let mut data = rgba.into_raw();
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3] as u16;
+        let (r, g, b) = (px[0] as u16, px[1] as u16, px[2] as u16);
+        px[0] = ((b * a + 127) / 255) as u8;
+        px[1] = ((g * a + 127) / 255) as u8;
+        px[2] = ((r * a + 127) / 255) as u8;
+    }
+    Some((w, h, data))
 }
 
 /// `a` applied first, then `b` (row-vector 3x2 matrices).
@@ -319,13 +390,11 @@ impl D2dGpuSurface {
         if let Some(cached) = self.images.get(path) {
             return cached.clone();
         }
-        let loaded = tiny_skia::Pixmap::load_png(path).ok().and_then(|pm| {
-            let w = pm.width();
-            let h = pm.height();
-            let mut bgra = pm.data().to_vec();
-            for px in bgra.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
+        // A slideshow walks through many pictures; do not keep every one of them on the GPU.
+        if self.images.len() >= 48 {
+            self.images.clear();
+        }
+        let loaded = load_picture_bgra(path, 1280).and_then(|(w, h, bgra)| {
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -572,24 +641,23 @@ impl D2dGpuSurface {
                         w,
                         h,
                         opacity,
+                        fit,
                     } => {
                         if *opacity <= 0.01 {
                             continue;
                         }
                         if let Some(bmp) = self.get_or_load_image(path) {
-                            let dst = D2D_RECT_F {
-                                left: *x,
-                                top: *y,
-                                right: x + w,
-                                bottom: y + h,
-                            };
+                            let size = bmp.GetSize();
+                            let (s, d) = fit_rects(*fit, size.width, size.height, *x, *y, *w, *h);
+                            let src = D2D_RECT_F { left: s[0], top: s[1], right: s[2], bottom: s[3] };
+                            let dst = D2D_RECT_F { left: d[0], top: d[1], right: d[2], bottom: d[3] };
                             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
                                 &dc,
                                 &bmp,
                                 Some(&dst),
                                 opacity.clamp(0.0, 1.0),
                                 windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                None,
+                                Some(&src),
                             );
                         }
                     }
@@ -720,5 +788,47 @@ fn rgba_to_d2d(rgba: [u8; 4]) -> windows::Win32::Graphics::Direct2D::Common::D2D
         g: rgba[1] as f32 / 255.0,
         b: rgba[2] as f32 / 255.0,
         a: rgba[3] as f32 / 255.0,
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn cover_crops_the_picture_and_contain_shrinks_the_box() {
+        // A 400x200 landscape picture in a 100x100 square.
+        let (src, dst) = fit_rects(ImageFit::Cover, 400.0, 200.0, 10.0, 20.0, 100.0, 100.0);
+        assert_eq!(src, [100.0, 0.0, 300.0, 200.0], "middle square of the picture");
+        assert_eq!(dst, [10.0, 20.0, 110.0, 120.0], "whole box");
+
+        let (src, dst) = fit_rects(ImageFit::Contain, 400.0, 200.0, 10.0, 20.0, 100.0, 100.0);
+        assert_eq!(src, [0.0, 0.0, 400.0, 200.0], "whole picture");
+        assert_eq!(dst, [10.0, 45.0, 110.0, 95.0], "letterboxed, centred");
+
+        let (src, dst) = fit_rects(ImageFit::Stretch, 400.0, 200.0, 10.0, 20.0, 100.0, 100.0);
+        assert_eq!((src, dst), ([0.0, 0.0, 400.0, 200.0], [10.0, 20.0, 110.0, 120.0]));
+    }
+
+    #[test]
+    fn jpeg_and_png_decode_to_premultiplied_bgra_and_big_photos_shrink() {
+        let dir = std::env::temp_dir().join(format!("wristrig-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A wide red JPEG, larger than the size cap.
+        let jpg = dir.join("photo.jpg");
+        image::RgbImage::from_pixel(2000, 1000, image::Rgb([255, 0, 0])).save(&jpg).unwrap();
+        let (w, h, data) = load_picture_bgra(jpg.to_str().unwrap(), 1280).expect("jpeg decodes");
+        assert_eq!((w, h), (1280, 640));
+        assert!(data[2] > 240 && data[0] < 20 && data[3] == 255, "BGRA order: {:?}", &data[..4]);
+
+        // A half-transparent white PNG comes out premultiplied.
+        let png = dir.join("glass.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 128])).save(&png).unwrap();
+        let (_, _, data) = load_picture_bgra(png.to_str().unwrap(), 1280).expect("png decodes");
+        assert_eq!(&data[..4], &[128, 128, 128, 128]);
+
+        assert!(load_picture_bgra(dir.join("missing.png").to_str().unwrap(), 1280).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

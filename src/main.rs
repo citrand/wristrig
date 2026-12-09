@@ -584,6 +584,19 @@ fn handle_system_command(
                 let cfg_bg = Arc::clone(shared_config);
                 st.set("_registry", "catalog_status", Value::String(format!("Installing {name}...")));
                 tokio::spawn(async move {
+                    // An app that is running holds its executable open: stop it while its files are
+                    // replaced. It is started again below, whether the install succeeds or not.
+                    let was_running = kind_owned == "app"
+                        && sup_bg
+                            .lock()
+                            .map(|mut sup| {
+                                let running = sup.is_running(&id_owned);
+                                if running {
+                                    sup.apply_widget_toggle(&id_owned, false, &st);
+                                }
+                                running
+                            })
+                            .unwrap_or(false);
                     match catalog::install_zip_package(&zip_url, sha.as_deref(), &target_dir).await {
                         Ok(()) => {
                             if kind_owned == "app" {
@@ -610,6 +623,11 @@ fn handle_system_command(
                             }));
                         }
                         Err(err) => {
+                            if was_running {
+                                if let Ok(mut sup) = sup_bg.lock() {
+                                    sup.apply_widget_toggle(&id_owned, true, &st);
+                                }
+                            }
                             st.set("_registry", "catalog_status", Value::String("Install failed".into()));
                             warn!(error = %err, "catalog package install failed");
                         }

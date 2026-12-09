@@ -352,9 +352,81 @@ pub async fn install_zip_package(
         }
     }
 
+    extract_zip_package(bytes.as_ref(), target_dir)?;
+    info!(dir = %target_dir.display(), url = %zip_url, "installed ZIP package");
+    Ok(())
+}
+
+/// Suffix of a file written next to its destination while a package is being unpacked.
+const STAGED_SUFFIX: &str = ".wr-new";
+/// Suffix of a replaced file that could not be deleted yet because a running process still maps it.
+const RETIRED_SUFFIX: &str = ".wr-old";
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Delete staged / retired files left behind by an earlier install (best effort).
+fn remove_install_leftovers(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            remove_install_leftovers(&path);
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(STAGED_SUFFIX) || name.ends_with(RETIRED_SUFFIX) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Move `staged` over `target`. Windows refuses to overwrite an executable that is still running but
+/// allows renaming it, so a locked target is moved aside first and deleted by a later install.
+fn replace_file(staged: &Path, target: &Path) -> std::io::Result<()> {
+    if fs::rename(staged, target).is_ok() {
+        return Ok(());
+    }
+    let retired = (0..32)
+        .map(|n| with_suffix(target, &format!(".{n}{RETIRED_SUFFIX}")))
+        .find(|candidate| {
+            let _ = fs::remove_file(candidate);
+            !candidate.exists()
+        })
+        .unwrap_or_else(|| with_suffix(target, RETIRED_SUFFIX));
+    fs::rename(target, &retired)?;
+    if let Err(err) = fs::rename(staged, target) {
+        let _ = fs::rename(&retired, target);
+        return Err(err);
+    }
+    let _ = fs::remove_file(&retired);
+    Ok(())
+}
+
+/// Manifests carry the installed version, so they are swapped in last: an install that stops half way
+/// must not look complete to the catalog.
+fn is_package_manifest(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("app.json" | "widget.json" | "theme.json")
+    )
+}
+
+/// Unpack a package ZIP into `target_dir`.
+///
+/// Every file is first written next to its destination under a temporary name; only when the whole
+/// archive has been unpacked are the files moved into place. A corrupt or truncated archive therefore
+/// leaves the existing install untouched, and files of a running app can still be replaced.
+pub fn extract_zip_package(bytes: &[u8], target_dir: &Path) -> Result<()> {
     fs::create_dir_all(target_dir)?;
-    let cursor = Cursor::new(bytes.as_ref());
-    let mut archive = zip::ZipArchive::new(cursor).context("failed to open downloaded ZIP")?;
+    remove_install_leftovers(target_dir);
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("failed to open downloaded ZIP")?;
 
     // Detect if all entries share a single top-level directory (e.g. `<id>/theme.json`) and strip it.
     let strip_prefix: Option<String> = {
@@ -384,36 +456,150 @@ pub async fn install_zip_package(
         }
     };
 
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        let raw_path = PathBuf::from(file.name());
-        let rel_path = if let Some(prefix) = &strip_prefix {
-            raw_path.strip_prefix(prefix).unwrap_or(&raw_path).to_path_buf()
-        } else {
-            raw_path
-        };
+    // Phase 1: unpack everything under temporary names.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut stage_all = || -> Result<()> {
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let raw_path = PathBuf::from(file.name());
+            let rel_path = if let Some(prefix) = &strip_prefix {
+                raw_path.strip_prefix(prefix).unwrap_or(&raw_path).to_path_buf()
+            } else {
+                raw_path
+            };
 
-        // Guard against Zip Slip (`..` or absolute paths).
-        if rel_path.as_os_str().is_empty()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        {
-            continue;
-        }
+            // Guard against Zip Slip (`..` or absolute paths).
+            if rel_path.as_os_str().is_empty()
+                || rel_path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            {
+                continue;
+            }
 
-        let out_path = target_dir.join(&rel_path);
-        if file.is_dir() {
-            fs::create_dir_all(&out_path)?;
-        } else {
+            let out_path = target_dir.join(&rel_path);
+            if file.is_dir() {
+                fs::create_dir_all(&out_path)?;
+                continue;
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = fs::File::create(&out_path)?;
+            let staged_path = with_suffix(&out_path, STAGED_SUFFIX);
+            let mut out = fs::File::create(&staged_path)
+                .with_context(|| format!("failed to write {}", staged_path.display()))?;
+            staged.push((staged_path, out_path));
             std::io::copy(&mut file, &mut out)?;
         }
+        Ok(())
+    };
+    if let Err(err) = stage_all() {
+        for (staged_path, _) in &staged {
+            let _ = fs::remove_file(staged_path);
+        }
+        return Err(err);
     }
 
-    info!(dir = %target_dir.display(), url = %zip_url, "installed ZIP package");
+    // Phase 2: move the unpacked files into place, manifests last.
+    staged.sort_by_key(|(_, out_path)| is_package_manifest(out_path));
+    for (staged_path, out_path) in &staged {
+        replace_file(staged_path, out_path)
+            .with_context(|| format!("failed to replace {}", out_path.display()))?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod package_install_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("wristrig-test-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn package(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in files {
+            writer.start_file(*name, options).expect("start file");
+            writer.write_all(data).expect("write file");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(STAGED_SUFFIX) || n.ends_with(RETIRED_SUFFIX))
+            .collect()
+    }
+
+    /// The reported failure: updating an app whose executable is running. Windows refuses to overwrite
+    /// the file, so the old installer stopped after `app.json` and left the old executable behind.
+    #[cfg(windows)]
+    #[test]
+    fn update_replaces_the_executable_of_a_running_app() {
+        let dir = scratch_dir("running");
+        let exe = dir.join("app.exe");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        fs::copy(Path::new(&system_root).join("System32").join("ping.exe"), &exe).expect("copy stand-in exe");
+        fs::write(dir.join("app.json"), br#"{"version":"1.0.0"}"#).expect("old manifest");
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start stand-in app");
+
+        // Precondition: this is the lock that broke the update.
+        assert!(fs::File::create(&exe).is_err(), "a running executable must not be writable");
+
+        let zip = package(&[
+            ("app/app.json", br#"{"version":"2.0.0"}"#.as_slice()),
+            ("app/app.exe", b"NEW BUILD".as_slice()),
+            ("app/layouts/us.json", b"{}".as_slice()),
+        ]);
+        let result = extract_zip_package(&zip, &dir);
+        let _ = child.kill();
+        let _ = child.wait();
+        result.expect("update of a running app");
+
+        assert_eq!(fs::read(&exe).expect("new exe"), b"NEW BUILD");
+        assert_eq!(fs::read(dir.join("app.json")).expect("manifest"), br#"{"version":"2.0.0"}"#);
+        assert_eq!(fs::read(dir.join("layouts").join("us.json")).expect("layout"), b"{}");
+
+        // Once the old process is gone, the next install removes the file that was moved aside.
+        extract_zip_package(&zip, &dir).expect("second install");
+        assert!(leftovers(&dir).is_empty(), "leftovers: {:?}", leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_archive_leaves_the_existing_install_untouched() {
+        let dir = scratch_dir("broken");
+        fs::write(dir.join("app.json"), br#"{"version":"1.0.0"}"#).expect("old manifest");
+        fs::write(dir.join("app.exe"), b"OLD BUILD").expect("old exe");
+
+        // A valid archive cut off in the middle of its second file.
+        let zip = package(&[
+            ("app/app.json", br#"{"version":"2.0.0"}"#.as_slice()),
+            ("app/app.exe", vec![7u8; 4096].as_slice()),
+        ]);
+        assert!(extract_zip_package(&zip[..zip.len() / 2], &dir).is_err());
+
+        assert_eq!(fs::read(dir.join("app.json")).expect("manifest"), br#"{"version":"1.0.0"}"#);
+        assert_eq!(fs::read(dir.join("app.exe")).expect("exe"), b"OLD BUILD");
+        assert!(leftovers(&dir).is_empty(), "leftovers: {:?}", leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -550,6 +550,11 @@ impl ManagedWidgetSupervisor {
         out
     }
 
+    /// Whether the supervisor currently owns a running process for this widget.
+    pub fn is_running(&self, id: &str) -> bool {
+        self.children.contains_key(id)
+    }
+
     /// Start or stop a single widget at runtime when toggled from a skin settings panel.
     pub fn apply_widget_toggle(&mut self, id: &str, enabled: bool, store: &WidgetStateStore) {
         if enabled {

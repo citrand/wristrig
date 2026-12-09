@@ -3343,15 +3343,15 @@ impl NativeSkinRenderer {
                         self.draw_rounded_card(inst_x, inst_y, inst_w, inst_h, 15.0, scale_alpha(inst_fill, opacity), scale_alpha(palette.border, opacity), 1.0);
                         let sw = measure_text_width(&self.font_mono, status, 11.0);
                         self.draw_text(true, status, inst_x + ((inst_w - sw) * 0.5).max(4.0), inst_y + 9.0, 11.0, scale_alpha(palette.text, opacity));
-                        if status != "INSTALLED" {
-                            self.hit_rects.push(HitRect {
-                                x: inst_x,
-                                y: inst_y,
-                                w: inst_w,
-                                h: inst_h,
-                                command: format!("sys:install_catalog:{kind}:{id}"),
-                            });
-                        }
+                        // INSTALLED stays tappable: it reinstalls the package, which repairs an install
+                        // that an earlier, interrupted update left incomplete.
+                        self.hit_rects.push(HitRect {
+                            x: inst_x,
+                            y: inst_y,
+                            w: inst_w,
+                            h: inst_h,
+                            command: format!("sys:install_catalog:{kind}:{id}"),
+                        });
                     }
                 } else if self.active_settings_category == "APPS" {
                     let widgets = store

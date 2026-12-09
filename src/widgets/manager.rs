@@ -792,7 +792,11 @@ impl ManagedWidgetSupervisor {
                 let val_str = match &current {
                     serde_json::Value::Bool(b) => if *b { "ON".into() } else { "OFF".into() },
                     serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Number(n) => n.to_string(),
+                    // Stepped values are stored as f64; show whole numbers as "80", not "80.0".
+                    serde_json::Value::Number(n) => match n.as_f64() {
+                        Some(f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{f:.0}"),
+                        _ => n.to_string(),
+                    },
                     _ => "--".into(),
                 };
                 if decl.kind == "number" {

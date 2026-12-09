@@ -174,13 +174,49 @@ pub struct WidgetSettingDecl {
     pub step: Option<f64>,
 }
 
+/// Fixed strings of the settings panel, translated, published to `_registry.settings_ui`.
+pub fn settings_ui_labels(i18n: &crate::i18n::I18n) -> serde_json::Value {
+    const LABELS: [(&str, &str); 17] = [
+        ("tab.DISPLAY", "Display"),
+        ("tab.ALERTS", "Alerts"),
+        ("tab.APPS", "Apps"),
+        ("tab.CATALOG", "Catalog"),
+        ("tab.SYSTEM", "System"),
+        ("back", "Back"),
+        ("cancel", "Cancel"),
+        ("refresh", "Refresh"),
+        ("check", "Check"),
+        ("update", "Update"),
+        ("install", "Install"),
+        ("installed", "Installed"),
+        ("update_available", "Update available"),
+        ("connected", "Connected"),
+        ("offline", "Offline"),
+        ("no_settings", "This app has no settings."),
+        ("app_off", "Turn the app on to change its settings."),
+    ];
+    let map: serde_json::Map<String, serde_json::Value> = LABELS
+        .iter()
+        .map(|(key, fallback)| {
+            (
+                key.to_string(),
+                serde_json::Value::String(i18n.t(&format!("ui.{key}"), fallback)),
+            )
+        })
+        .collect();
+    serde_json::Value::Object(map)
+}
+
+/// Section prefix of an app's own settings (`app:<id>`) in `_registry.settings`.
+pub const APP_SECTION_PREFIX: &str = "app:";
+
 /// Flattened entry published to `_registry.settings` for skins' `settings_panel` node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedSettingItem {
     pub section: String,
     pub label: String,
     pub value: String,
-    /// `"step"` (uses `dec_cmd`/`inc_cmd`), `"select"` (dropdown using `options` + `select_cmd_prefix`), or `"cycle"`/`"toggle"` (uses `action_cmd`).
+    /// `"step"` (uses `dec_cmd`/`inc_cmd`), `"select"` (dropdown using `options` + `select_cmd_prefix`), `"cycle"`/`"toggle"` (uses `action_cmd`), or `"confirm"` (runs `action_cmd` after a second tap).
     pub control: String,
     #[serde(default)]
     pub action_cmd: Option<String>,
@@ -593,7 +629,7 @@ impl ManagedWidgetSupervisor {
         };
         let mut items = vec![
             UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "DISPLAY".into(),
                 label: i18n.t("settings.language", "Language"),
                 value: lang_val,
                 control: if available_languages.len() > 1 { "select".into() } else { "cycle".into() },
@@ -604,7 +640,7 @@ impl ManagedWidgetSupervisor {
                 select_cmd_prefix: Some("sys:select_language:".into()),
             },
             UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "DISPLAY".into(),
                 label: i18n.t("settings.theme", "Theme"),
                 value: app_cfg.skin.active.clone(),
                 control: if available_themes.len() > 1 { "select".into() } else { "cycle".into() },
@@ -615,7 +651,7 @@ impl ManagedWidgetSupervisor {
                 select_cmd_prefix: Some("sys:select_theme:".into()),
             },
             UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "DISPLAY".into(),
                 label: i18n.t("settings.hand", "Hand"),
                 value: match app_cfg.wrist.hand {
                     crate::config::WristHand::Left => i18n.t("val.left", "LEFT"),
@@ -629,21 +665,7 @@ impl ManagedWidgetSupervisor {
                 select_cmd_prefix: None,
             },
             UnifiedSettingItem {
-                section: "GENERAL".into(),
-                label: i18n.t("settings.wrist_side", "Wrist Side"),
-                value: match app_cfg.wrist.preset {
-                    crate::config::WristPreset::BackOfWrist => i18n.t("val.back", "BACK"),
-                    crate::config::WristPreset::InnerWrist => i18n.t("val.inner", "INNER"),
-                },
-                control: "cycle".into(),
-                action_cmd: Some("sys:toggle_preset".into()),
-                dec_cmd: None,
-                inc_cmd: None,
-                options: Vec::new(),
-                select_cmd_prefix: None,
-            },
-            UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "DISPLAY".into(),
                 label: i18n.t("settings.opacity", "Opacity"),
                 value: format!("{}%", (app_cfg.wrist.opacity.clamp(0.25, 1.0) * 100.0).round() as i32),
                 control: "step".into(),
@@ -654,18 +676,7 @@ impl ManagedWidgetSupervisor {
                 select_cmd_prefix: None,
             },
             UnifiedSettingItem {
-                section: "GENERAL".into(),
-                label: i18n.t("settings.panel_size", "Panel Size"),
-                value: format!("{:.1}cm", app_cfg.wrist.width_meters * 100.0),
-                control: "step".into(),
-                action_cmd: None,
-                dec_cmd: Some("sys:wrist_nudge:width:-0.01".into()),
-                inc_cmd: Some("sys:wrist_nudge:width:0.01".into()),
-                options: Vec::new(),
-                select_cmd_prefix: None,
-            },
-            UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "ALERTS".into(),
                 label: i18n.t("settings.popup_alerts", "Popup Alerts"),
                 value: if app_cfg.notifications.enabled {
                     i18n.t("val.on", "ON")
@@ -680,7 +691,7 @@ impl ManagedWidgetSupervisor {
                 select_cmd_prefix: None,
             },
             UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "ALERTS".into(),
                 label: i18n.t("settings.alert_position", "Alert Position"),
                 value: if app_cfg.notifications.position.eq_ignore_ascii_case("top") {
                     i18n.t("val.top", "TOP")
@@ -695,7 +706,7 @@ impl ManagedWidgetSupervisor {
                 select_cmd_prefix: Some("sys:select_notif_pos:".into()),
             },
             UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "ALERTS".into(),
                 label: i18n.t("settings.alert_duration", "Alert Duration"),
                 value: format!("{:.0}s", app_cfg.notifications.duration_sec.clamp(1.5, 15.0)),
                 control: "step".into(),
@@ -706,7 +717,7 @@ impl ManagedWidgetSupervisor {
                 select_cmd_prefix: None,
             },
             UnifiedSettingItem {
-                section: "GENERAL".into(),
+                section: "ALERTS".into(),
                 label: i18n.t("settings.xsoverlay_bridge", "XSOverlay Alerts"),
                 value: if app_cfg.compat.notification_bridge.websocket_enabled
                     || app_cfg.compat.notification_bridge.udp_enabled
@@ -717,6 +728,21 @@ impl ManagedWidgetSupervisor {
                 },
                 control: "toggle".into(),
                 action_cmd: Some("sys:toggle_xsoverlay_notif".into()),
+                dec_cmd: None,
+                inc_cmd: None,
+                options: Vec::new(),
+                select_cmd_prefix: None,
+            },
+            UnifiedSettingItem {
+                section: "SYSTEM".into(),
+                label: i18n.t("settings.update_check", "Check Updates on Start"),
+                value: if app_cfg.updates.check_on_startup {
+                    i18n.t("val.on", "ON")
+                } else {
+                    i18n.t("val.off", "OFF")
+                },
+                control: "toggle".into(),
+                action_cmd: Some("sys:toggle_update_check".into()),
                 dec_cmd: None,
                 inc_cmd: None,
                 options: Vec::new(),
@@ -756,7 +782,7 @@ impl ManagedWidgetSupervisor {
                 section: "SYSTEM".into(),
                 label: i18n.t("settings.restart_app", "Restart WristRig"),
                 value: i18n.t("val.restart", "RESTART"),
-                control: "cycle".into(),
+                control: "confirm".into(),
                 action_cmd: Some("sys:restart_app".into()),
                 dec_cmd: None,
                 inc_cmd: None,
@@ -767,7 +793,7 @@ impl ManagedWidgetSupervisor {
                 section: "SYSTEM".into(),
                 label: i18n.t("settings.quit_app", "Quit WristRig"),
                 value: i18n.t("val.quit", "QUIT"),
-                control: "cycle".into(),
+                control: "confirm".into(),
                 action_cmd: Some("sys:quit_app".into()),
                 dec_cmd: None,
                 inc_cmd: None,
@@ -783,11 +809,8 @@ impl ManagedWidgetSupervisor {
             if !app_cfg.widgets.is_enabled(id) || manifest.settings.is_empty() {
                 continue;
             }
-            let section = if manifest.name.is_empty() {
-                id.to_uppercase()
-            } else {
-                manifest.name.to_uppercase()
-            };
+            // Not a tab of its own: the settings panel opens it from the app's row in APPS.
+            let section = format!("{APP_SECTION_PREFIX}{id}");
             let saved_map = app_cfg.widgets.settings.get(id);
             for decl in &manifest.settings {
                 let current = saved_map

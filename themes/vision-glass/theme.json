@@ -166,7 +166,6 @@
           "type": "row",
           "gap": 10,
           "children": [
-            { "type": "button", "flex": 1, "h": 54, "shape": "pill", "label": "OSC Toggle", "on_click": "action:osc_toggle_example" },
             { "type": "button", "flex": 1, "h": 54, "shape": "pill", "label": "Switch Theme", "on_click": "sys:cycle_theme" }
           ]
         },

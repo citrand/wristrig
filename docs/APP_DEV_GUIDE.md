@@ -56,7 +56,7 @@ WristRig apps are independent processes or declarative external services install
     "current_photo": "string"
   },
 
-  // Per-app settings surfaced automatically as a dedicated tab in WristRig Settings
+  // Per-app settings, shown on the app's own page (Settings > Apps > the app's row)
   // Persisted in `wristrig.json` and replayed as `setting_changed` events on WebSocket register.
   "settings": [
     {

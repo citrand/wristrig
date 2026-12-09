@@ -136,7 +136,7 @@ Any node except `spacer` may also carry **`x`** and/or **`y`** (canvas pixels). 
 | `favorites_bar` | Pinned app dock (`max_items`, `shape`, `gap`, `empty_text`) |
 | `widget_embed` | Inline app widget (`widget_id`, `variant`, `empty_text`) |
 | `widget_grid` | Auto-populated app launcher (`columns`, `rows`, `gap`, `padding`, `card_height`, `font_size`, `title`) |
-| `settings_panel` | Unified Settings with dropdowns (`tab_position`, `layout`, `tab_style`, `row_height`, `tab_bg`, `tab_active_bg`, `row_bg`) |
+| `settings_panel` | Unified Settings with dropdowns (`tab_position`, `layout`, `tab_style`, `row_height`, `tab_bg`, `tab_active_bg`, `row_bg`). Its tabs are fixed (`DISPLAY`, `ALERTS`, `APPS`, `CATALOG`, `SYSTEM`); an app's own settings open from its row in `APPS` |
 | `list` | Clickable/scrollable list (`items_key`, `title`, `row_height`, `font_size`, `padding`, `on_item_click`, `after_click_state`) |
 
 ---

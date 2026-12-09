@@ -399,6 +399,8 @@ fn handle_system_command(
     let mut widgets_changed = false;
     let mut skin_changed = false;
     let mut notif_changed = false;
+    // A setting with no live consumer to notify: only saved and shown again.
+    let mut misc_changed = false;
 
     if cmd == "refresh_settings" {
         if let Ok(sup) = shared_supervisor.lock() {
@@ -412,6 +414,7 @@ fn handle_system_command(
         cfg.compat.notification_bridge.websocket_enabled = next;
         cfg.compat.notification_bridge.udp_enabled = next;
         compat_service.apply_config(cfg.compat.notification_bridge.clone());
+        misc_changed = true;
         info!(enabled = next, "toggled XSOverlay-compatible notification bridge");
     } else if cmd == "toggle_steamvr_autolaunch" {
         let current = store
@@ -423,7 +426,11 @@ fn handle_system_command(
     } else if cmd == "toggle_debug_console" {
         cfg.debug_console = !cfg.debug_console;
         set_debug_console_enabled(cfg.debug_console);
+        misc_changed = true;
         info!(enabled = cfg.debug_console, "toggled debug console logging");
+    } else if cmd == "toggle_update_check" {
+        cfg.updates.check_on_startup = !cfg.updates.check_on_startup;
+        misc_changed = true;
     } else if cmd == "restart_app" || cmd == "quit_app" {
         let restart = cmd == "restart_app";
         let st = store.clone();
@@ -879,7 +886,7 @@ fn handle_system_command(
             router.set_active_theme(build_theme_snapshot(&m, &cfg.skin.theme));
         }
     }
-    if wrist_changed || widgets_changed || skin_changed || notif_changed {
+    if wrist_changed || widgets_changed || skin_changed || notif_changed || misc_changed {
         publish_settings_to_store(store, &cfg);
         if let Ok(sup) = shared_supervisor.lock() {
             sync_widget_registry(store, &sup, &cfg, locales_root);
@@ -952,6 +959,7 @@ fn sync_widget_registry(
     )) {
         store.set("_registry", "settings", val);
     }
+    store.set("_registry", "settings_ui", crate::widgets::manager::settings_ui_labels(&i18n));
     let board = if cfg.widgets.home_board.is_empty() {
         default_home_board_items(&cfg.widgets)
     } else {

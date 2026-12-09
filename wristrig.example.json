@@ -30,31 +30,5 @@
       "udp_port": 42069
     }
   },
-  "actions": [
-    {
-      "id": "osc_toggle_example",
-      "label": "OSC Toggle",
-      "kind": "osc",
-      "target": "127.0.0.1:9000",
-      "address": "/avatar/parameters/WristRigToggle",
-      "args": [{ "type": "bool", "value": true }],
-      "timeout_ms": 1000
-    },
-    {
-      "id": "http_ping_example",
-      "label": "Local Webhook",
-      "kind": "http",
-      "method": "POST",
-      "url": "http://127.0.0.1:8765/api/event",
-      "timeout_ms": 1500
-    },
-    {
-      "id": "launch_steam_example",
-      "label": "Steam VR",
-      "kind": "launch",
-      "program": "steam://open/vr",
-      "args": [],
-      "timeout_ms": 3000
-    }
-  ]
+  "actions": []
 }

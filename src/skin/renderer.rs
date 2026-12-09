@@ -22,6 +22,7 @@ use crate::skin::d2d::UiDrawCmd;
 use crate::skin::surface::SurfaceReaderCache;
 use crate::skin::{BoxProps, FloatingWindowDef, SkinAnchor, SkinManifest, SkinNode, parse_hex_rgba};
 use crate::vr::overlay::VrPointerEvent;
+use crate::widgets::manager::APP_SECTION_PREFIX;
 use crate::widgets::store::WidgetStateStore;
 
 /// Command emitted by the declarative skin engine when a button is clicked in VR.
@@ -88,6 +89,10 @@ pub struct NativeSkinRenderer {
     active_settings_category: String,
     settings_dropdown: Option<(String, String, Vec<String>, String)>,
     settings_dropdown_candidates: Vec<(String, String, Vec<String>, String)>,
+    /// App whose own settings page is open inside the APPS tab.
+    settings_app: Option<String>,
+    /// Command of the `confirm` setting that was tapped once and waits for the second tap.
+    settings_confirm: Option<String>,
     list_scroll: usize,
     grid_page: usize,
     widget_embeds: HashMap<(String, String), SkinNode>,
@@ -165,9 +170,11 @@ impl NativeSkinRenderer {
             modal_fade: 0.0,
             theme_order,
             active_theme,
-            active_settings_category: "GENERAL".to_string(),
+            active_settings_category: "DISPLAY".to_string(),
             settings_dropdown: None,
             settings_dropdown_candidates: Vec::new(),
+            settings_app: None,
+            settings_confirm: None,
             list_scroll: 0,
             grid_page: 0,
             widget_embeds: HashMap::new(),
@@ -861,9 +868,37 @@ impl NativeSkinRenderer {
             return None;
         }
         if let Some(cat) = cmd.strip_prefix("set_settings_cat:") {
+            // GENERAL was split into DISPLAY and ALERTS in 0.1.10; older themes may still name it.
+            let cat = if cat == "GENERAL" { "DISPLAY" } else { cat };
             self.active_settings_category = cat.to_string();
             self.settings_dropdown = None;
+            self.settings_app = None;
+            self.settings_confirm = None;
             self.list_scroll = 0;
+            self.dirty = true;
+            return None;
+        }
+        if let Some(app_id) = cmd.strip_prefix("settings_app_open:") {
+            self.settings_app = Some(app_id.to_string());
+            self.settings_dropdown = None;
+            self.list_scroll = 0;
+            self.dirty = true;
+            return None;
+        }
+        if cmd == "settings_app_close" {
+            self.settings_app = None;
+            self.settings_dropdown = None;
+            self.list_scroll = 0;
+            self.dirty = true;
+            return None;
+        }
+        if let Some(target) = cmd.strip_prefix("settings_confirm_ask:") {
+            self.settings_confirm = Some(target.to_string());
+            self.dirty = true;
+            return None;
+        }
+        if cmd == "settings_confirm_cancel" {
+            self.settings_confirm = None;
             self.dirty = true;
             return None;
         }
@@ -3045,20 +3080,34 @@ impl NativeSkinRenderer {
                     .and_then(|v| v.as_array().cloned())
                     .unwrap_or_default();
 
-                let mut categories: Vec<String> = vec![
-                    "GENERAL".to_string(),
-                    "APPS".to_string(),
-                    "CATALOG".to_string(),
-                ];
+                let ui_labels = store
+                    .get_value("_registry.settings_ui")
+                    .unwrap_or(Value::Null);
+                let ui_label = |key: &str, fallback: &str| -> String {
+                    ui_labels
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or(fallback)
+                        .to_string()
+                };
+
+                // The tabs are fixed. An app's own settings (`app:<id>` sections) open from its
+                // row in APPS, so installing apps does not add tabs.
+                let mut categories: Vec<String> = ["DISPLAY", "ALERTS", "APPS", "CATALOG", "SYSTEM"]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect();
                 for it in &all_settings {
                     if let Some(sec) = it.get("section").and_then(Value::as_str) {
-                        if !categories.iter().any(|c| c == sec) {
+                        if !sec.starts_with(APP_SECTION_PREFIX)
+                            && !categories.iter().any(|c| c == sec)
+                        {
                             categories.push(sec.to_string());
                         }
                     }
                 }
                 if !categories.iter().any(|c| c == &self.active_settings_category) {
-                    self.active_settings_category = "GENERAL".to_string();
+                    self.active_settings_category = "DISPLAY".to_string();
                 }
 
                 let tab_pos = tab_position.as_deref().unwrap_or("top");
@@ -3113,7 +3162,7 @@ impl NativeSkinRenderer {
                             scale_alpha(tborder, opacity),
                             1.0 + 0.4 * ht,
                         );
-                        let label_t = truncate_str(cat, 11);
+                        let label_t = truncate_str(&ui_label(&format!("tab.{cat}"), cat), 11);
                         self.draw_text(
                             true,
                             &label_t,
@@ -3143,7 +3192,7 @@ impl NativeSkinRenderer {
                     let inner_w = (w - 24.0).max(120.0);
                     let tab_w = ((inner_w - tab_gap * (categories.len().saturating_sub(1) as f32))
                         / categories.len().max(1) as f32)
-                        .clamp(76.0, 160.0);
+                        .clamp(52.0, 160.0);
 
                     for (i, cat) in categories.iter().enumerate() {
                         let tx = x + 12.0 + (i as f32) * (tab_w + tab_gap);
@@ -3181,7 +3230,7 @@ impl NativeSkinRenderer {
                             scale_alpha(tborder, opacity),
                             1.0 + 0.4 * ht,
                         );
-                        let label_t = truncate_str(cat, 10);
+                        let label_t = truncate_str(&ui_label(&format!("tab.{cat}"), cat), 10);
                         let tw = measure_text_width(&self.font_mono, &label_t, 12.0);
                         self.draw_text(
                             true,
@@ -3211,25 +3260,13 @@ impl NativeSkinRenderer {
                 let row_gap = 6.0;
 
                 if self.active_settings_category == "CATALOG" {
-                    // Top Updater + Release Notes card
-                    let upd_status = store
-                        .get_value("_updater.status")
-                        .and_then(|v| v.as_str().map(|s| s.to_string()))
-                        .unwrap_or_else(|| "v0.1.0".to_string());
-                    let upd_avail = store
-                        .get_value("_updater.available")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let release_notes = store
-                        .get_value("_updater.release_notes")
-                        .and_then(|v| v.as_str().map(|s| s.to_string()))
-                        .unwrap_or_default();
+                    // Status line of the catalog and its refresh button. The core updater is in SYSTEM.
                     let cat_status = store
                         .get_value("_registry.catalog_status")
                         .and_then(|v| v.as_str().map(|s| s.to_string()))
                         .unwrap_or_else(|| "Tap Refresh to browse".to_string());
 
-                    let banner_h = if release_notes.is_empty() { 48.0 } else { 78.0 };
+                    let banner_h = 44.0;
                     self.draw_rounded_card(
                         content_x,
                         content_y,
@@ -3237,60 +3274,45 @@ impl NativeSkinRenderer {
                         banner_h,
                         self.manifest.style.button_radius.min(18.0),
                         scale_alpha(row_base_col, opacity),
-                        scale_alpha(if upd_avail { palette.accent } else { palette.border }, opacity),
+                        scale_alpha(palette.border, opacity),
                         1.2,
                     );
                     self.draw_text(
-                        true,
-                        &format!("WRISTRIG  •  {upd_status}"),
+                        false,
+                        &truncate_str(&cat_status, 30),
                         content_x + 12.0,
-                        content_y + 10.0,
-                        12.0,
-                        scale_alpha(if upd_avail { palette.accent } else { palette.text }, opacity),
-                    );
-                    self.draw_text(
-                        true,
-                        &truncate_str(&cat_status, 28),
-                        content_x + 12.0,
-                        content_y + 27.0,
-                        10.5,
+                        content_y + 14.0,
+                        12.5,
                         scale_alpha(palette.muted, opacity),
                     );
-                    if !release_notes.is_empty() {
-                        let first_notes = release_notes
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("");
-                        self.draw_text(
-                            false,
-                            &truncate_str(first_notes, 54),
-                            content_x + 12.0,
-                            content_y + 48.0,
-                            12.0,
-                            scale_alpha(palette.text, opacity),
-                        );
-                    }
 
-                    // Action buttons on right of banner: Refresh / Check / Update
+                    let ref_lbl = ui_label("refresh", "Refresh");
+                    let ref_tw = measure_text_width(&self.font_ui, &ref_lbl, 12.0);
                     let btn_h = 30.0;
-                    let btn_y = content_y + 9.0;
-                    let ref_w = 78.0;
+                    let btn_y = content_y + 7.0;
+                    let ref_w = (ref_tw + 28.0).clamp(78.0, 140.0);
                     let ref_x = content_x + content_w - ref_w - 8.0;
-                    let chk_w = 72.0;
-                    let chk_x = ref_x - chk_w - 6.0;
-
-                    self.draw_rounded_card(ref_x, btn_y, ref_w, btn_h, 15.0, scale_alpha(palette.button_bg, opacity), scale_alpha(palette.border, opacity), 1.0);
-                    self.draw_text(true, "Refresh", ref_x + 12.0, btn_y + 9.0, 11.5, scale_alpha(palette.text, opacity));
-                    self.hit_rects.push(HitRect { x: ref_x, y: btn_y, w: ref_w, h: btn_h, command: "sys:refresh_catalog".into() });
-
-                    let (chk_cmd, chk_lbl, chk_fill) = if upd_avail {
-                        ("sys:apply_core_update", "Update!", with_alpha(palette.accent, 210))
-                    } else {
-                        ("sys:check_core_update", "Check", palette.button_bg)
-                    };
-                    self.draw_rounded_card(chk_x, btn_y, chk_w, btn_h, 15.0, scale_alpha(chk_fill, opacity), scale_alpha(palette.accent, opacity), 1.0);
-                    self.draw_text(true, chk_lbl, chk_x + 12.0, btn_y + 9.0, 11.5, scale_alpha(palette.text, opacity));
-                    self.hit_rects.push(HitRect { x: chk_x, y: btn_y, w: chk_w, h: btn_h, command: chk_cmd.into() });
+                    let ref_cmd = "sys:refresh_catalog";
+                    let ref_ht = self.hover_progress.get(ref_cmd).copied().unwrap_or(0.0);
+                    self.draw_rounded_card(
+                        ref_x,
+                        btn_y,
+                        ref_w,
+                        btn_h,
+                        15.0,
+                        scale_alpha(lerp_rgba(palette.button_bg, palette.button_hover_bg, ref_ht), opacity),
+                        scale_alpha(lerp_rgba(palette.border, palette.accent, ref_ht), opacity),
+                        1.0 + 0.4 * ref_ht,
+                    );
+                    self.draw_text(
+                        false,
+                        &ref_lbl,
+                        ref_x + ((ref_w - ref_tw) * 0.5).max(6.0),
+                        btn_y + 8.0,
+                        12.0,
+                        scale_alpha(palette.text, opacity),
+                    );
+                    self.hit_rects.push(HitRect { x: ref_x, y: btn_y, w: ref_w, h: btn_h, command: ref_cmd.into() });
 
                     // Catalog items list below banner
                     let list_y = content_y + banner_h + 8.0;
@@ -3341,8 +3363,13 @@ impl NativeSkinRenderer {
                             _ => palette.button_bg,
                         };
                         self.draw_rounded_card(inst_x, inst_y, inst_w, inst_h, 15.0, scale_alpha(inst_fill, opacity), scale_alpha(palette.border, opacity), 1.0);
-                        let sw = measure_text_width(&self.font_mono, status, 11.0);
-                        self.draw_text(true, status, inst_x + ((inst_w - sw) * 0.5).max(4.0), inst_y + 9.0, 11.0, scale_alpha(palette.text, opacity));
+                        let status_lbl = match status {
+                            "UPDATE" => ui_label("update", "Update"),
+                            "INSTALLED" => ui_label("installed", "Installed"),
+                            _ => ui_label("install", "Install"),
+                        };
+                        let sw = measure_text_width(&self.font_ui, &status_lbl, 11.5);
+                        self.draw_text(false, &status_lbl, inst_x + ((inst_w - sw) * 0.5).max(4.0), inst_y + 8.0, 11.5, scale_alpha(palette.text, opacity));
                         // INSTALLED stays tappable: it reinstalls the package, which repairs an install
                         // that an earlier, interrupted update left incomplete.
                         self.hit_rects.push(HitRect {
@@ -3353,7 +3380,11 @@ impl NativeSkinRenderer {
                             command: format!("sys:install_catalog:{kind}:{id}"),
                         });
                     }
-                } else if self.active_settings_category == "APPS" {
+                } else if self.active_settings_category == "APPS" && self.settings_app.is_none() {
+                    let catalog_items = store
+                        .get_value("_registry.catalog")
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
                     let widgets = store
                         .get_value("_registry.widgets")
                         .and_then(|v| v.as_array().cloned())
@@ -3368,7 +3399,6 @@ impl NativeSkinRenderer {
                         let rw = content_w;
                         let wid = it.get("id").and_then(Value::as_str).unwrap_or("");
                         let wname = it.get("name").and_then(Value::as_str).unwrap_or(wid);
-                        let kind = it.get("kind").and_then(Value::as_str).unwrap_or("WIDGET");
                         let enabled = it.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                         let favorite = it.get("favorite").and_then(Value::as_bool).unwrap_or(false);
                         let connected = store
@@ -3377,7 +3407,10 @@ impl NativeSkinRenderer {
                             .unwrap_or(false);
                         let cmd = format!("sys:toggle_widget:{wid}");
                         let fav_cmd = format!("sys:toggle_favorite:{wid}");
-                        let ht = self.hover_progress.get(&cmd).copied().unwrap_or(0.0);
+                        // The row opens the app's own page (its settings and its update).
+                        let open_cmd = format!("settings_app_open:{wid}");
+                        let has_update = catalog_has_update(&catalog_items, wid);
+                        let ht = self.hover_progress.get(&open_cmd).copied().unwrap_or(0.0);
 
                         self.draw_rounded_card(
                             rx,
@@ -3390,8 +3423,23 @@ impl NativeSkinRenderer {
                             1.0 + 0.4 * ht,
                         );
                         self.draw_text(false, &truncate_str(wname, 20), rx + 14.0, ry + 7.0, 15.0, scale_alpha(palette.text, opacity));
-                        let status_line = format!("{kind}  •  {}", if connected { "Connected" } else { "Offline" });
-                        self.draw_text(true, &status_line, rx + 14.0, ry + 26.0, 10.5, scale_alpha(if connected { palette.success } else { palette.muted }, opacity));
+                        let mut status_line = if connected {
+                            ui_label("connected", "Connected")
+                        } else {
+                            ui_label("offline", "Offline")
+                        };
+                        if has_update {
+                            status_line.push_str("  •  ");
+                            status_line.push_str(&ui_label("update_available", "Update available"));
+                        }
+                        let status_col = if has_update {
+                            palette.accent
+                        } else if connected {
+                            palette.success
+                        } else {
+                            palette.muted
+                        };
+                        self.draw_text(false, &status_line, rx + 14.0, ry + 26.0, 10.5, scale_alpha(status_col, opacity));
 
                         // Favorite star pin button (left of ON/OFF toggle)
                         let fav_w = 36.0;
@@ -3444,19 +3492,220 @@ impl NativeSkinRenderer {
                             y: ry,
                             w: pill_w + 16.0,
                             h: row_h,
-                            command: cmd.clone(),
+                            command: cmd,
                         });
-                        // Clicking the left label area also toggles enable
+                        self.draw_text(false, "›", fav_x - 20.0, ry + (row_h - 22.0) * 0.5, 18.0, scale_alpha(palette.muted, opacity));
                         self.hit_rects.push(HitRect {
                             x: rx,
                             y: ry,
                             w: (fav_x - rx - 4.0).max(40.0),
                             h: row_h,
-                            command: cmd,
+                            command: open_cmd,
                         });
                     }
                 } else {
                     self.settings_dropdown_candidates.clear();
+                    let app_page = if self.active_settings_category == "APPS" {
+                        self.settings_app.clone()
+                    } else {
+                        None
+                    };
+                    let list_section = match &app_page {
+                        Some(app_id) => format!("{APP_SECTION_PREFIX}{app_id}"),
+                        None => self.active_settings_category.clone(),
+                    };
+                    let registry_widgets = store
+                        .get_value("_registry.widgets")
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                    let app_entry = app_page.as_deref().and_then(|app_id| {
+                        registry_widgets
+                            .iter()
+                            .find(|w| w.get("id").and_then(Value::as_str) == Some(app_id))
+                    });
+
+                    // Whatever sits above the list: the header of an app's page, or the core updater.
+                    let (content_y, content_h) = if let Some(app_id) = app_page.as_deref() {
+                        let hdr_h = 38.0;
+                        let btn_h = 28.0;
+                        let btn_y = content_y + (hdr_h - btn_h) * 0.5;
+                        let app_name = app_entry
+                            .and_then(|w| w.get("name").and_then(Value::as_str))
+                            .unwrap_or(app_id)
+                            .to_string();
+
+                        let back_cmd = "settings_app_close";
+                        let back_lbl = format!("‹ {}", ui_label("back", "Back"));
+                        let back_tw = measure_text_width(&self.font_ui, &back_lbl, 12.5);
+                        let back_w = (back_tw + 26.0).max(72.0);
+                        let back_ht = self.hover_progress.get(back_cmd).copied().unwrap_or(0.0);
+                        self.draw_rounded_card(
+                            content_x,
+                            btn_y,
+                            back_w,
+                            btn_h,
+                            btn_h * 0.5,
+                            scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, back_ht), opacity),
+                            scale_alpha(lerp_rgba(palette.border, palette.accent, back_ht), opacity),
+                            1.0 + 0.4 * back_ht,
+                        );
+                        self.draw_text(
+                            false,
+                            &back_lbl,
+                            content_x + (back_w - back_tw) * 0.5,
+                            btn_y + 7.0,
+                            12.5,
+                            scale_alpha(palette.text, opacity),
+                        );
+                        self.hit_rects.push(HitRect {
+                            x: content_x,
+                            y: btn_y,
+                            w: back_w,
+                            h: btn_h,
+                            command: back_cmd.to_string(),
+                        });
+                        self.draw_text(
+                            false,
+                            &truncate_str(&app_name, 18),
+                            content_x + back_w + 12.0,
+                            content_y + 10.0,
+                            15.5,
+                            scale_alpha(palette.text, opacity),
+                        );
+
+                        let catalog_items = store
+                            .get_value("_registry.catalog")
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        if catalog_has_update(&catalog_items, app_id) {
+                            let upd_cmd = format!("sys:install_catalog:app:{app_id}");
+                            let upd_lbl = ui_label("update", "Update");
+                            let upd_tw = measure_text_width(&self.font_ui, &upd_lbl, 12.5);
+                            let upd_w = (upd_tw + 28.0).max(76.0);
+                            let upd_x = content_x + content_w - upd_w;
+                            let upd_ht = self.hover_progress.get(&upd_cmd).copied().unwrap_or(0.0);
+                            self.draw_rounded_card(
+                                upd_x,
+                                btn_y,
+                                upd_w,
+                                btn_h,
+                                btn_h * 0.5,
+                                scale_alpha(with_alpha(palette.accent, 190 + (40.0 * upd_ht) as u8), opacity),
+                                scale_alpha(palette.accent, opacity),
+                                1.0 + 0.4 * upd_ht,
+                            );
+                            self.draw_text(
+                                false,
+                                &upd_lbl,
+                                upd_x + (upd_w - upd_tw) * 0.5,
+                                btn_y + 7.0,
+                                12.5,
+                                scale_alpha(palette.text, opacity),
+                            );
+                            self.hit_rects.push(HitRect {
+                                x: upd_x,
+                                y: btn_y,
+                                w: upd_w,
+                                h: btn_h,
+                                command: upd_cmd,
+                            });
+                        }
+                        (content_y + hdr_h + 8.0, (content_h - hdr_h - 8.0).max(40.0))
+                    } else if list_section == "SYSTEM" && self.settings_dropdown.is_none() {
+                        let upd_status = store
+                            .get_value("_updater.status")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        let upd_avail = store
+                            .get_value("_updater.available")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let release_notes = store
+                            .get_value("_updater.release_notes")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        let first_notes = release_notes
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .to_string();
+
+                        let banner_h = if first_notes.is_empty() { 46.0 } else { 66.0 };
+                        self.draw_rounded_card(
+                            content_x,
+                            content_y,
+                            content_w,
+                            banner_h,
+                            self.manifest.style.button_radius.min(18.0),
+                            scale_alpha(row_base_col, opacity),
+                            scale_alpha(if upd_avail { palette.accent } else { palette.border }, opacity),
+                            1.2,
+                        );
+                        self.draw_text(
+                            false,
+                            &truncate_str(&format!("WristRig  •  {upd_status}"), 36),
+                            content_x + 12.0,
+                            content_y + 14.0,
+                            13.5,
+                            scale_alpha(if upd_avail { palette.accent } else { palette.text }, opacity),
+                        );
+                        if !first_notes.is_empty() {
+                            self.draw_text(
+                                false,
+                                &truncate_str(&first_notes, 54),
+                                content_x + 12.0,
+                                content_y + 40.0,
+                                11.5,
+                                scale_alpha(palette.muted, opacity),
+                            );
+                        }
+
+                        let (chk_cmd, chk_lbl) = if upd_avail {
+                            ("sys:apply_core_update", ui_label("update", "Update"))
+                        } else {
+                            ("sys:check_core_update", ui_label("check", "Check"))
+                        };
+                        let chk_tw = measure_text_width(&self.font_ui, &chk_lbl, 12.0);
+                        let chk_w = (chk_tw + 28.0).max(72.0);
+                        let chk_h = 30.0;
+                        let chk_x = content_x + content_w - chk_w - 8.0;
+                        let chk_y = content_y + 8.0;
+                        let chk_ht = self.hover_progress.get(chk_cmd).copied().unwrap_or(0.0);
+                        let chk_fill = if upd_avail {
+                            with_alpha(palette.accent, 210)
+                        } else {
+                            lerp_rgba(palette.button_bg, palette.button_hover_bg, chk_ht)
+                        };
+                        self.draw_rounded_card(
+                            chk_x,
+                            chk_y,
+                            chk_w,
+                            chk_h,
+                            15.0,
+                            scale_alpha(chk_fill, opacity),
+                            scale_alpha(palette.accent, opacity),
+                            1.0 + 0.4 * chk_ht,
+                        );
+                        self.draw_text(
+                            false,
+                            &chk_lbl,
+                            chk_x + (chk_w - chk_tw) * 0.5,
+                            chk_y + 8.0,
+                            12.0,
+                            scale_alpha(palette.text, opacity),
+                        );
+                        self.hit_rects.push(HitRect {
+                            x: chk_x,
+                            y: chk_y,
+                            w: chk_w,
+                            h: chk_h,
+                            command: chk_cmd.to_string(),
+                        });
+                        (content_y + banner_h + 8.0, (content_h - banner_h - 8.0).max(46.0))
+                    } else {
+                        (content_y, content_h)
+                    };
+
                     if let Some((dd_label, dd_current, dd_options, _dd_prefix)) =
                         self.settings_dropdown.clone()
                     {
@@ -3496,10 +3745,11 @@ impl NativeSkinRenderer {
                             scale_alpha(lerp_rgba(palette.border, palette.accent, close_ht), opacity),
                             1.0 + 0.4 * close_ht,
                         );
-                        let back_w = measure_text_width(&self.font_ui, "✕ Back", 12.5);
+                        let close_lbl = format!("✕ {}", ui_label("back", "Back"));
+                        let back_w = measure_text_width(&self.font_ui, &close_lbl, 12.5);
                         self.draw_text(
                             false,
-                            "✕ Back",
+                            &close_lbl,
                             close_x + (close_w - back_w) * 0.5,
                             close_y + 7.0,
                             12.5,
@@ -3574,10 +3824,28 @@ impl NativeSkinRenderer {
                         let filtered: Vec<&Value> = all_settings
                             .iter()
                             .filter(|it| {
-                                it.get("section").and_then(Value::as_str)
-                                    == Some(self.active_settings_category.as_str())
+                                it.get("section").and_then(Value::as_str) == Some(list_section.as_str())
                             })
                             .collect();
+                        if filtered.is_empty() && app_page.is_some() {
+                            // Settings of an app that is switched off are not published.
+                            let app_enabled = app_entry
+                                .and_then(|w| w.get("enabled").and_then(Value::as_bool))
+                                .unwrap_or(false);
+                            let msg = if app_enabled {
+                                ui_label("no_settings", "This app has no settings.")
+                            } else {
+                                ui_label("app_off", "Turn the app on to change its settings.")
+                            };
+                            self.draw_text(
+                                false,
+                                &msg,
+                                content_x + 12.0,
+                                content_y + 14.0,
+                                13.0,
+                                scale_alpha(palette.muted, opacity),
+                            );
+                        }
                         let cols = if layout.as_deref() == Some("grid") && content_w >= 420.0 {
                             2usize
                         } else {
@@ -3748,6 +4016,99 @@ impl NativeSkinRenderer {
                                     h: pill_h,
                                     command: open_cmd,
                                 });
+                            } else if control == "confirm" {
+                                // Restart / quit: the first tap arms the row, the second one runs it.
+                                if let Some(cmd) = it.get("action_cmd").and_then(Value::as_str) {
+                                    let pill_h = 32.0;
+                                    let pill_y = ry + (row_h - pill_h) * 0.5;
+                                    let armed = self.settings_confirm.as_deref() == Some(cmd);
+                                    let go_w = if armed { 104.0 } else { 156.0_f32.min(rw * 0.6) };
+                                    let go_x = rx + rw - go_w - 8.0;
+                                    let go_cmd = if armed {
+                                        cmd.to_string()
+                                    } else {
+                                        format!("settings_confirm_ask:{cmd}")
+                                    };
+                                    let ht = self.hover_progress.get(&go_cmd).copied().unwrap_or(0.0);
+                                    let (go_fill, go_border) = if armed {
+                                        (with_alpha(palette.danger, 170 + (60.0 * ht) as u8), palette.danger)
+                                    } else {
+                                        (
+                                            lerp_rgba(palette.surface, palette.button_hover_bg, ht),
+                                            lerp_rgba(palette.border, palette.accent, ht),
+                                        )
+                                    };
+                                    self.draw_rounded_card(
+                                        go_x,
+                                        pill_y,
+                                        go_w,
+                                        pill_h,
+                                        pill_h * 0.5,
+                                        scale_alpha(go_fill, opacity),
+                                        scale_alpha(go_border, opacity),
+                                        1.1 + 0.4 * ht,
+                                    );
+                                    let go_lbl = if armed {
+                                        format!("{}?", truncate_str(value, 10))
+                                    } else {
+                                        truncate_str(value, 16)
+                                    };
+                                    let gw = measure_text_width(&self.font_ui, &go_lbl, 13.0);
+                                    self.draw_text(
+                                        false,
+                                        &go_lbl,
+                                        go_x + ((go_w - gw) * 0.5).max(8.0),
+                                        pill_y + 8.0,
+                                        13.0,
+                                        scale_alpha(palette.text, opacity),
+                                    );
+                                    self.hit_rects.push(HitRect {
+                                        x: go_x,
+                                        y: pill_y,
+                                        w: go_w,
+                                        h: pill_h,
+                                        command: go_cmd,
+                                    });
+
+                                    if armed {
+                                        // Narrow cells (two-column layouts) only have room for a mark.
+                                        let cancel_lbl = if rw < 320.0 {
+                                            "✕".to_string()
+                                        } else {
+                                            ui_label("cancel", "Cancel")
+                                        };
+                                        let cw = measure_text_width(&self.font_ui, &cancel_lbl, 13.0);
+                                        let cancel_w = (cw + 26.0).max(38.0);
+                                        let cancel_x = go_x - cancel_w - 6.0;
+                                        let cancel_cmd = "settings_confirm_cancel";
+                                        let cht = self.hover_progress.get(cancel_cmd).copied().unwrap_or(0.0);
+                                        self.draw_rounded_card(
+                                            cancel_x,
+                                            pill_y,
+                                            cancel_w,
+                                            pill_h,
+                                            pill_h * 0.5,
+                                            scale_alpha(lerp_rgba(palette.surface, palette.button_hover_bg, cht), opacity),
+                                            scale_alpha(lerp_rgba(palette.border, palette.accent, cht), opacity),
+                                            1.1 + 0.4 * cht,
+                                        );
+                                        self.draw_text(
+                                            false,
+                                            &cancel_lbl,
+                                            cancel_x + (cancel_w - cw) * 0.5,
+                                            pill_y + 8.0,
+                                            13.0,
+                                            scale_alpha(palette.text, opacity),
+                                        );
+                                        self.hit_rects.push(HitRect {
+                                            x: cancel_x,
+                                            y: pill_y,
+                                            w: cancel_w,
+                                            h: pill_h,
+                                            command: cancel_cmd.to_string(),
+                                        });
+                                    }
+                                }
                             } else if let Some(cmd) = it.get("action_cmd").and_then(Value::as_str) {
                                 let pill_w = 156.0;
                                 let pill_h = 32.0;
@@ -4687,6 +5048,15 @@ fn with_alpha(c: [u8; 4], a: u8) -> [u8; 4] {
     [c[0], c[1], c[2], a]
 }
 
+/// Whether the published catalog lists a newer version of the installed app `app_id`.
+fn catalog_has_update(catalog_items: &[Value], app_id: &str) -> bool {
+    catalog_items.iter().any(|it| {
+        it.get("kind").and_then(Value::as_str) == Some("app")
+            && it.get("id").and_then(Value::as_str) == Some(app_id)
+            && it.get("status").and_then(Value::as_str) == Some("UPDATE")
+    })
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -5369,5 +5739,138 @@ mod free_placement_tests {
         let flowed = parse(r#"{"type":"text","text":"hi"}"#);
         let out = serde_json::to_value(&flowed).unwrap();
         assert!(out.get("x").is_none() && out.get("y").is_none());
+    }
+}
+
+#[cfg(test)]
+mod settings_panel_tests {
+    use super::*;
+
+    fn settings_panel_fixture(tab_position: &str, w: u32, h: u32) -> (NativeSkinRenderer, WidgetStateStore) {
+        let manifest: SkinManifest = serde_json::from_str(&format!(
+            r##"{{
+              "schema_version": 3, "id": "set", "name": "Set", "version": "1.0.0",
+              "canvas": {{ "width": {w}, "height": {h} }},
+              "colors": {{ "sky": {{ "label": "Sky", "accent": "#38bdf8" }} }},
+              "root": {{ "type": "col", "w": {w}, "h": {h}, "card": "bg", "children": [
+                {{ "type": "settings_panel", "h": {h}, "tab_position": "{tab_position}" }}
+              ] }},
+              "states": {{}}
+            }}"##
+        ))
+        .expect("manifest");
+        let renderer = NativeSkinRenderer::new(manifest, &SkinConfig::default()).expect("renderer");
+        let store = WidgetStateStore::new();
+        store.set(
+            "_registry",
+            "settings",
+            serde_json::json!([
+                { "section": "DISPLAY", "label": "Hand", "value": "LEFT", "control": "cycle", "action_cmd": "sys:toggle_hand" },
+                { "section": "ALERTS", "label": "Popup Alerts", "value": "ON", "control": "toggle", "action_cmd": "sys:toggle_hud_notif" },
+                { "section": "SYSTEM", "label": "Quit WristRig", "value": "QUIT", "control": "confirm", "action_cmd": "sys:quit_app" },
+                { "section": "app:keyboard", "label": "Key Click Sound", "value": "ON", "control": "cycle", "action_cmd": "sys:widget_setting_cycle:keyboard:sound" }
+            ]),
+        );
+        store.set(
+            "_registry",
+            "widgets",
+            serde_json::json!([
+                { "id": "keyboard", "name": "Keyboard", "kind": "MANAGED", "enabled": true, "favorite": false },
+                { "id": "obs", "name": "OBS", "kind": "MANAGED", "enabled": false, "favorite": false }
+            ]),
+        );
+        store.set(
+            "_registry",
+            "catalog",
+            serde_json::json!([
+                { "kind": "app", "id": "keyboard", "name": "Keyboard", "version": "2.3.0", "status": "UPDATE" },
+                { "kind": "theme", "id": "halo-watch", "name": "Halo Watch", "version": "1.0.0", "status": "INSTALLED" }
+            ]),
+        );
+        (renderer, store)
+    }
+
+    fn has_cmd(renderer: &NativeSkinRenderer, cmd: &str) -> bool {
+        renderer.hit_rects.iter().any(|r| r.command == cmd)
+    }
+
+    /// The tabs are the same five whatever is installed: an app's settings do not add one.
+    #[test]
+    fn settings_panel_has_five_fixed_tabs() {
+        for tab_position in ["left", "top", "bottom"] {
+            let (mut renderer, store) = settings_panel_fixture(tab_position, 440, 420);
+            renderer.render(&store);
+            let tabs: Vec<&str> = renderer
+                .hit_rects
+                .iter()
+                .filter_map(|r| r.command.strip_prefix("set_settings_cat:"))
+                .collect();
+            assert_eq!(tabs, ["DISPLAY", "ALERTS", "APPS", "CATALOG", "SYSTEM"], "{tab_position}");
+            assert!(has_cmd(&renderer, "sys:toggle_hand"));
+        }
+    }
+
+    /// A theme written for the old tabs still lands on a tab that exists.
+    #[test]
+    fn settings_panel_maps_the_old_general_tab() {
+        let (mut renderer, store) = settings_panel_fixture("left", 520, 420);
+        renderer.execute_command("set_settings_cat:ALERTS");
+        renderer.execute_command("set_settings_cat:GENERAL");
+        renderer.render(&store);
+        assert_eq!(renderer.active_settings_category, "DISPLAY");
+        assert!(has_cmd(&renderer, "sys:toggle_hand"));
+    }
+
+    /// An app's row opens its own page, which holds its settings, its update and the way back.
+    #[test]
+    fn settings_panel_opens_an_app_page_from_the_apps_tab() {
+        let (mut renderer, store) = settings_panel_fixture("left", 520, 420);
+        renderer.execute_command("set_settings_cat:APPS");
+        renderer.render(&store);
+        assert!(has_cmd(&renderer, "sys:toggle_widget:keyboard"));
+        assert!(has_cmd(&renderer, "settings_app_open:keyboard"));
+        assert!(!has_cmd(&renderer, "sys:widget_setting_cycle:keyboard:sound"));
+
+        renderer.execute_command("settings_app_open:keyboard");
+        renderer.render(&store);
+        assert!(has_cmd(&renderer, "sys:widget_setting_cycle:keyboard:sound"));
+        assert!(has_cmd(&renderer, "sys:install_catalog:app:keyboard"));
+        assert!(!has_cmd(&renderer, "sys:toggle_widget:obs"));
+
+        renderer.execute_command("settings_app_close");
+        renderer.render(&store);
+        assert!(has_cmd(&renderer, "sys:toggle_widget:obs"));
+
+        // An app without a newer version in the catalog gets no update button.
+        renderer.execute_command("settings_app_open:obs");
+        renderer.render(&store);
+        assert!(!has_cmd(&renderer, "sys:install_catalog:app:obs"));
+        assert!(has_cmd(&renderer, "settings_app_close"));
+    }
+
+    /// Quit and restart need two taps, and the core updater is in SYSTEM, not in CATALOG.
+    #[test]
+    fn settings_panel_confirms_before_quitting() {
+        let (mut renderer, store) = settings_panel_fixture("left", 520, 420);
+        renderer.execute_command("set_settings_cat:SYSTEM");
+        renderer.render(&store);
+        assert!(has_cmd(&renderer, "sys:check_core_update"));
+        assert!(has_cmd(&renderer, "settings_confirm_ask:sys:quit_app"));
+        assert!(!has_cmd(&renderer, "sys:quit_app"));
+
+        renderer.execute_command("settings_confirm_ask:sys:quit_app");
+        renderer.render(&store);
+        assert!(has_cmd(&renderer, "sys:quit_app"));
+        assert!(has_cmd(&renderer, "settings_confirm_cancel"));
+
+        renderer.execute_command("settings_confirm_cancel");
+        renderer.render(&store);
+        assert!(!has_cmd(&renderer, "sys:quit_app"));
+
+        renderer.execute_command("set_settings_cat:CATALOG");
+        renderer.render(&store);
+        assert!(has_cmd(&renderer, "sys:refresh_catalog"));
+        assert!(has_cmd(&renderer, "sys:install_catalog:theme:halo-watch"));
+        assert!(!has_cmd(&renderer, "sys:check_core_update"));
     }
 }

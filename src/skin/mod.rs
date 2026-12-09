@@ -3,6 +3,7 @@
 pub mod d2d;
 pub mod renderer;
 pub mod surface;
+pub mod transition;
 
 use std::collections::HashMap;
 use std::fs;
@@ -35,7 +36,8 @@ pub struct SkinAnimationConfig {
     /// Duration (ms) for button hover glow fade-in/out. `0` makes hover instant.
     #[serde(default = "default_hover_ms")]
     pub hover_ms: u32,
-    /// Floating window open animation style: `"none"`, `"fade"` (default), `"scale_fade"`, or `"slide_up"`.
+    /// Floating window open animation style: `"none"`, `"fade"` (default), `"scale_fade"`, `"pop"`,
+    /// `"zoom_out"`, `"slide_up"`, `"slide_down"`, `"slide_left"`, `"slide_right"` or `"drop"`.
     #[serde(default = "default_window_open_anim")]
     pub window_open: String,
     /// Duration (ms) for floating window open animation.
@@ -53,6 +55,31 @@ pub struct SkinAnimationConfig {
     /// Whether holding and dragging a swipe applies live rubber-band visual offset.
     #[serde(default)]
     pub swipe_rubber_band: bool,
+    /// Effect played when a button switches the screen (`set_state`). See
+    /// `transition::EFFECTS`; the default `"fade"` is the classic fade-in.
+    #[serde(default = "default_state_transition")]
+    pub state_transition: String,
+    /// Effect per target screen, overriding `state_transition` (e.g. `{ "settings": "zoom_in" }`).
+    #[serde(default)]
+    pub state_transitions: HashMap<String, String>,
+    /// Time (ms) the old screen takes to leave before the new one appears. `0` (default) swaps
+    /// the content at once and only animates the new screen.
+    #[serde(default)]
+    pub state_out_ms: u32,
+    /// Easing curve for screen and modal effects: `"out"`, `"linear"`, `"in"`, `"in_out"`,
+    /// `"back"`, `"bounce"` or `"elastic"`. Unset uses each effect's own curve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easing: Option<String>,
+    /// Effect played when an in-panel modal opens (same names as `state_transition`).
+    #[serde(default = "default_state_transition")]
+    pub modal_open: String,
+    /// Floating window close animation: `"none"`, `"fade"` (default) or `"reverse"` (the open
+    /// animation played backwards).
+    #[serde(default = "default_window_close_anim")]
+    pub window_close: String,
+    /// Duration (ms) for the floating window close animation.
+    #[serde(default = "default_window_close_ms")]
+    pub window_close_ms: u32,
 }
 
 impl Default for SkinAnimationConfig {
@@ -66,6 +93,13 @@ impl Default for SkinAnimationConfig {
             swipe_transition: default_swipe_transition(),
             swipe_distance_px: default_swipe_distance_px(),
             swipe_rubber_band: false,
+            state_transition: default_state_transition(),
+            state_transitions: HashMap::new(),
+            state_out_ms: 0,
+            easing: None,
+            modal_open: default_state_transition(),
+            window_close: default_window_close_anim(),
+            window_close_ms: default_window_close_ms(),
         }
     }
 }
@@ -84,6 +118,18 @@ fn default_window_open_scale() -> f32 {
 
 fn default_swipe_transition() -> String {
     "fade".to_string()
+}
+
+fn default_state_transition() -> String {
+    "fade".to_string()
+}
+
+fn default_window_close_anim() -> String {
+    "fade".to_string()
+}
+
+fn default_window_close_ms() -> u32 {
+    140
 }
 
 fn default_swipe_distance_px() -> f32 {
@@ -432,6 +478,9 @@ pub enum SkinNode {
         chamfer: Option<f32>,
         #[serde(default)]
         shadow: bool,
+        /// Keep this card solid: the user's background opacity setting does not thin it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        solid: bool,
         #[serde(default)]
         children: Vec<SkinNode>,
     },
@@ -457,6 +506,9 @@ pub enum SkinNode {
         chamfer: Option<f32>,
         #[serde(default)]
         shadow: bool,
+        /// Keep this card solid: the user's background opacity setting does not thin it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        solid: bool,
         #[serde(default)]
         children: Vec<SkinNode>,
     },
@@ -618,6 +670,10 @@ pub enum SkinNode {
         src: String,
         #[serde(default = "default_image_opacity")]
         opacity: f32,
+        /// The picture is part of the panel background: the user's background opacity setting
+        /// thins it together with the cards. Off by default (pictures are content).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backdrop: bool,
     },
     /// Circular progress arc / ring gauge (0..100 from `value_key`), ideal for round watch themes.
     Ring {

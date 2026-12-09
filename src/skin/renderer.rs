@@ -14,11 +14,12 @@ use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, SpreadMode,
     Stroke, Transform,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::SkinConfig;
 use crate::config::WristConfig;
-use crate::skin::d2d::UiDrawCmd;
+use crate::skin::d2d::{scale_about, UiDrawCmd};
+use crate::skin::transition::{self, TransitionFrame};
 use crate::skin::surface::SurfaceReaderCache;
 use crate::skin::{BoxProps, FloatingWindowDef, SkinAnchor, SkinManifest, SkinNode, parse_hex_rgba};
 use crate::vr::overlay::VrPointerEvent;
@@ -111,6 +112,17 @@ pub struct NativeSkinRenderer {
     node_dropdown: Option<(f32, f32, f32, String, String, Vec<String>, String)>,
     node_dropdown_candidates: Vec<(f32, f32, f32, String, String, Vec<String>, String)>,
     state_fade: f32,
+    /// Effect of the screen switch that is playing.
+    trans_effect: String,
+    /// The switch goes to a later screen (decides which side `"slide"` comes from).
+    trans_forward: bool,
+    /// Screen that is still leaving, with its progress (0..1).
+    outgoing: Option<(String, f32)>,
+    /// Screen root (plan index) whose children appear one after another this frame, with the
+    /// progress of the whole transition.
+    cascade: Option<(usize, f32)>,
+    /// How solid card backgrounds are (the user's setting). Text and controls ignore it.
+    backdrop_opacity: f32,
     animated_height: f32,
     target_height: f32,
     hit_rects: Vec<HitRect>,
@@ -130,6 +142,7 @@ pub struct NativeSkinRenderer {
 
 impl NativeSkinRenderer {
     pub fn new(manifest: SkinManifest, skin_config: &SkinConfig) -> Result<Self> {
+        warn_unknown_effects(&manifest);
         let width = manifest.canvas.width.max(128);
         let height = manifest.canvas.height.max(128);
         let pixmap = Pixmap::new(width, height).context("failed to allocate skin pixmap")?;
@@ -193,6 +206,11 @@ impl NativeSkinRenderer {
             node_dropdown: None,
             node_dropdown_candidates: Vec::new(),
             state_fade: 1.0,
+            trans_effect: "fade".to_string(),
+            trans_forward: true,
+            outgoing: None,
+            cascade: None,
+            backdrop_opacity: 1.0,
             animated_height: 0.0,
             target_height: 0.0,
             hit_rects: Vec::new(),
@@ -295,6 +313,16 @@ impl NativeSkinRenderer {
         self.dirty = true;
     }
 
+    /// Set how solid the panel background is (0 = cards invisible, 1 = as the theme draws them).
+    /// Only `row` / `col` cards and pictures marked `backdrop` follow it.
+    pub fn set_backdrop_opacity(&mut self, opacity: f32) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if (self.backdrop_opacity - opacity).abs() > 0.001 {
+            self.backdrop_opacity = opacity;
+            self.dirty = true;
+        }
+    }
+
     pub fn theme_dir(&self) -> Option<&std::path::PathBuf> {
         self.theme_dir.as_ref()
     }
@@ -320,14 +348,125 @@ impl NativeSkinRenderer {
         }
         self.manifest = manifest;
         self.state_fade = 0.0;
+        self.trans_effect = "fade".to_string();
+        self.outgoing = None;
         self.dirty = true;
+        warn_unknown_effects(&self.manifest);
         info!(skin = %self.manifest.id, "hot-reloaded Flexbox skin.json");
+    }
+
+    /// Switch to `target` and start the theme's effect for it.
+    fn begin_state_transition(&mut self, target: &str) {
+        let anim = &self.manifest.animation;
+        let effect = anim
+            .state_transitions
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| anim.state_transition.clone());
+        let order = self.manifest.swipe.as_ref().map(|s| s.order.as_slice()).unwrap_or(&[]);
+        let index_of = |name: &str| order.iter().position(|n| n == name);
+        self.trans_forward = match (index_of(&self.active_state), index_of(target)) {
+            (Some(from), Some(to)) => to >= from,
+            // Without a declared order, going back to the first screen reads as "back".
+            _ => target != self.manifest.default_state,
+        };
+        let plays_exit = anim.state_out_ms > 0 && anim.transition_ms > 0 && effect != "none";
+        self.outgoing = plays_exit.then(|| (self.active_state.clone(), 0.0));
+        self.trans_effect = effect;
+        self.active_state = target.to_string();
+        self.state_fade = 0.0;
+    }
+
+    /// A swipe gesture moves the screen itself (`animation.swipe_transition`), so the button
+    /// effect must not play on top of it.
+    fn use_swipe_transition(&mut self) {
+        self.outgoing = None;
+        self.trans_effect = "fade".to_string();
+    }
+
+    /// Placement of the switching screen for this frame, and the progress to cascade its
+    /// children with when the effect is `"cascade"`.
+    fn state_transition_frame(&self) -> (TransitionFrame, Option<f32>) {
+        let anim = &self.manifest.animation;
+        let distance = anim.swipe_distance_px.max(0.0);
+        let easing = anim.easing.as_deref();
+        let effect = self.trans_effect.as_str();
+        let (frame, shown) = match &self.outgoing {
+            Some((_, p)) => (
+                transition::exit_frame(effect, easing, *p, self.trans_forward, distance),
+                1.0 - *p,
+            ),
+            None => (
+                transition::enter_frame(effect, easing, self.state_fade, self.trans_forward, distance),
+                self.state_fade,
+            ),
+        };
+        let cascade = (effect == "cascade" && self.outgoing.is_none() && shown < 1.0).then_some(shown);
+        (self.drawable_frame(frame, shown), cascade)
+    }
+
+    /// The CPU renderer cannot scale or clip; such effects fall back to a plain fade there.
+    fn drawable_frame(&self, frame: TransitionFrame, shown: f32) -> TransitionFrame {
+        if !self.gpu_mode && frame.needs_gpu() {
+            TransitionFrame {
+                opacity: transition::ease("out", shown),
+                ..TransitionFrame::REST
+            }
+        } else {
+            frame
+        }
+    }
+
+    /// Emit the GPU clip / scale of `frame` for content occupying `(x, y, w, h)`.
+    /// Returns what was pushed, for `pop_transition_fx`.
+    fn push_transition_fx(&mut self, frame: &TransitionFrame, x: f32, y: f32, w: f32, h: f32) -> (bool, bool) {
+        if !self.gpu_mode {
+            return (false, false);
+        }
+        let mut pushed = (false, false);
+        if let Some([l, t, r, b]) = frame.clip {
+            self.draw_cmds.push(UiDrawCmd::PushClip {
+                x: x + w * l,
+                y: y + h * t,
+                w: w * (r - l),
+                h: h * (b - t),
+            });
+            pushed.0 = true;
+        }
+        if frame.needs_gpu() && frame.clip.is_none() {
+            self.draw_cmds.push(UiDrawCmd::PushTransform {
+                m: scale_about(frame.sx, frame.sy, x + w * 0.5, y + h * 0.5),
+            });
+            pushed.1 = true;
+        }
+        pushed
+    }
+
+    fn pop_transition_fx(&mut self, pushed: (bool, bool)) {
+        if pushed.1 {
+            self.draw_cmds.push(UiDrawCmd::PopTransform);
+        }
+        if pushed.0 {
+            self.draw_cmds.push(UiDrawCmd::PopClip);
+        }
     }
 
     /// Advance 90Hz fade-in, height easing, and per-button hover animations.
     pub fn tick_animations(&mut self, dt_secs: f32) {
         let trans_secs = (self.manifest.animation.transition_ms as f32 / 1000.0).max(0.0);
-        if self.state_fade < 1.0 {
+        let out_secs = self.manifest.animation.state_out_ms as f32 / 1000.0;
+        if let Some((_, progress)) = self.outgoing.as_mut() {
+            // The old screen leaves first; the new one starts once it is gone.
+            if out_secs <= 0.001 || trans_secs <= 0.001 {
+                *progress = 1.0;
+            } else {
+                *progress += dt_secs / out_secs;
+            }
+            if *progress >= 1.0 {
+                self.outgoing = None;
+            }
+            self.dirty = true;
+        } else if self.state_fade < 1.0 {
             if trans_secs <= 0.001 {
                 self.state_fade = 1.0;
             } else {
@@ -616,6 +755,7 @@ impl NativeSkinRenderer {
                                 }
                                 if self.manifest.states.contains_key(&target_cmd) {
                                     let res = self.execute_command(&format!("set_state:{target_cmd}"));
+                                    self.use_swipe_transition();
                                     if !use_fade {
                                         self.state_fade = 1.0;
                                     }
@@ -633,6 +773,7 @@ impl NativeSkinRenderer {
                                 }
                                 if self.manifest.states.contains_key(&target_cmd) {
                                     let res = self.execute_command(&format!("set_state:{target_cmd}"));
+                                    self.use_swipe_transition();
                                     if !use_fade {
                                         self.state_fade = 1.0;
                                     }
@@ -667,6 +808,7 @@ impl NativeSkinRenderer {
                                         && self.active_state != target_state
                                     {
                                         self.active_state = target_state;
+                                        self.use_swipe_transition();
                                         self.state_fade = if use_fade { 0.0 } else { 1.0 };
                                         self.state_slide = if use_slide {
                                             if dx < 0.0 { (slide_dist, 0.0) } else { (-slide_dist, 0.0) }
@@ -750,8 +892,7 @@ impl NativeSkinRenderer {
         };
         if let Some(target_state) = post_state {
             if self.manifest.states.contains_key(target_state) && self.active_state != target_state {
-                self.active_state = target_state.to_string();
-                self.state_fade = 0.0;
+                self.begin_state_transition(target_state);
                 self.list_scroll = 0;
                 self.hovered_commands = [None, None];
                 self.dirty = true;
@@ -760,8 +901,7 @@ impl NativeSkinRenderer {
 
         if let Some(target_state) = cmd.strip_prefix("set_state:") {
             if self.manifest.states.contains_key(target_state) && self.active_state != target_state {
-                self.active_state = target_state.to_string();
-                self.state_fade = 0.0;
+                self.begin_state_transition(target_state);
                 self.hovered_commands = [None, None];
                 self.dirty = true;
                 return Some(SkinUiCommand::StateChanged(self.active_state.clone()));
@@ -1061,7 +1201,8 @@ impl NativeSkinRenderer {
             );
 
             // 2. Render resolved Flexbox tree recursively.
-            let state_opacity = ease_out_cubic(self.state_fade);
+            // The screen's own opacity is applied once, where the `state_switch` node is drawn.
+            let state_opacity = 1.0;
             let mut max_bottom: f32 = 48.0;
             self.render_built_node(
                 &taffy,
@@ -1124,18 +1265,37 @@ impl NativeSkinRenderer {
                             let mx = ((canvas_w - ml.size.width) * 0.5).max(16.0);
                             let my = ((visible_h - ml.size.height) * 0.5).max(12.0);
                             let mut m_bottom = visible_h;
+                            let anim = &self.manifest.animation;
+                            let m_frame = self.drawable_frame(
+                                transition::enter_frame(
+                                    &anim.modal_open,
+                                    anim.easing.as_deref(),
+                                    self.modal_fade,
+                                    true,
+                                    36.0,
+                                ),
+                                self.modal_fade,
+                            );
+                            let pushed = self.push_transition_fx(
+                                &m_frame,
+                                mx,
+                                my,
+                                ml.size.width,
+                                ml.size.height,
+                            );
                             self.render_built_node(
                                 &m_taffy,
                                 &m_plan,
                                 0,
-                                mx,
-                                my,
-                                modal_op,
+                                mx + m_frame.dx,
+                                my + m_frame.dy,
+                                m_frame.opacity,
                                 1.0,
                                 &palette,
                                 store,
                                 &mut m_bottom,
                             );
+                            self.pop_transition_fx(pushed);
                         }
                     }
                 }
@@ -1322,7 +1482,13 @@ impl NativeSkinRenderer {
                 }
             }
             SkinNode::StateSwitch { .. } => {
-                if let Some(sub) = self.manifest.states.get(&self.active_state).cloned() {
+                // While the old screen is still leaving, it is the one laid out and drawn.
+                let shown_state = self
+                    .outgoing
+                    .as_ref()
+                    .map(|(name, _)| name.as_str())
+                    .unwrap_or(self.active_state.as_str());
+                if let Some(sub) = self.manifest.states.get(shown_state).cloned() {
                     let c_idx = plan.len();
                     if let Some(cid) = self.build_taffy_node(taffy, plan, &sub, store, true) {
                         child_taffy_ids.push(cid);
@@ -1681,6 +1847,7 @@ impl NativeSkinRenderer {
                 radius,
                 chamfer,
                 shadow,
+                solid,
                 ..
             }
             | SkinNode::Col {
@@ -1689,14 +1856,17 @@ impl NativeSkinRenderer {
                 radius,
                 chamfer,
                 shadow,
+                solid,
                 ..
             } => {
                 if let Some(card_token) = card {
                     let r = radius.unwrap_or(default_radius);
-                    let fill = scale_alpha(resolve_color(card_token, palette), opacity);
+                    // The card is background: the user's setting thins it, not what sits on it.
+                    let card_opacity = if *solid { opacity } else { opacity * self.backdrop_opacity };
+                    let fill = scale_alpha(resolve_color(card_token, palette), card_opacity);
                     let border_c = scale_alpha(
                         resolve_color(border.as_deref().unwrap_or("border"), palette),
-                        opacity,
+                        card_opacity,
                     );
                     if let Some(cut) = chamfer {
                         if self.gpu_mode && *cut > 0.5 {
@@ -1715,19 +1885,33 @@ impl NativeSkinRenderer {
                         }
                     } else {
                         if *shadow {
-                            self.draw_soft_shadow(x, y, w, h, r, opacity);
+                            self.draw_soft_shadow(x, y, w, h, r, card_opacity);
                         }
                         self.draw_rounded_card(x, y, w, h, r, fill, border_c, 1.2);
                     }
                 }
-                for &c_idx in &item.children_indices {
+                // `"cascade"`: the children of the screen root rise in one after another.
+                let cascade_t = match self.cascade {
+                    Some((root, t)) if root == idx => {
+                        self.cascade = None;
+                        Some(t)
+                    }
+                    _ => None,
+                };
+                let cascade_dist = self.manifest.animation.swipe_distance_px.max(0.0);
+                let count = item.children_indices.len();
+                for (n, &c_idx) in item.children_indices.iter().enumerate() {
+                    let (rise, item_op) = match cascade_t {
+                        Some(t) => transition::cascade_item(t, n, count, cascade_dist),
+                        None => (0.0, 1.0),
+                    };
                     self.render_built_node(
                         taffy,
                         plan,
                         c_idx,
                         x,
-                        y,
-                        opacity,
+                        y + rise,
+                        opacity * item_op,
                         state_opacity,
                         palette,
                         store,
@@ -1736,7 +1920,11 @@ impl NativeSkinRenderer {
                 }
             }
             SkinNode::StateSwitch { .. } => {
+                let (frame, cascade_t) = self.state_transition_frame();
                 let (mut sx, mut sy) = self.state_slide;
+                sx += frame.dx;
+                sy += frame.dy;
+                let pushed = self.push_transition_fx(&frame, x, y, w, h);
                 // Subtle live rubber-band swipe feedback while dragging (controlled by theme `animation.swipe_rubber_band`).
                 if self.manifest.animation.swipe_rubber_band {
                     if let Some((psx, psy, pcx, pcy, _, true, _)) = self.pending_swipe {
@@ -1750,19 +1938,33 @@ impl NativeSkinRenderer {
                     }
                 }
                 for &c_idx in &item.children_indices {
+                    let mut screen_op = opacity * frame.opacity;
+                    if let Some(t) = cascade_t {
+                        let is_container =
+                            matches!(plan[c_idx].node, SkinNode::Row { .. } | SkinNode::Col { .. });
+                        if is_container {
+                            // The root's own card fades in quickly; its children follow in turn.
+                            self.cascade = Some((c_idx, t));
+                            screen_op *= transition::ease("out", t * 3.0);
+                        } else {
+                            screen_op *= transition::ease("out", t);
+                        }
+                    }
                     self.render_built_node(
                         taffy,
                         plan,
                         c_idx,
                         x + sx,
                         y + sy,
-                        opacity,
+                        screen_op,
                         state_opacity,
                         palette,
                         store,
                         max_bottom,
                     );
                 }
+                self.cascade = None;
+                self.pop_transition_fx(pushed);
             }
             SkinNode::Spacer { .. } => {}
             SkinNode::Text {
@@ -2897,8 +3099,10 @@ impl NativeSkinRenderer {
             SkinNode::Image {
                 src,
                 opacity: img_op,
+                backdrop,
                 ..
             } => {
+                let opacity = if *backdrop { opacity * self.backdrop_opacity } else { opacity };
                 if self.gpu_mode {
                     let p = std::path::Path::new(src);
                     let resolved = if p.is_absolute() {
@@ -5014,6 +5218,20 @@ fn apply_align_justify(s: &mut Style, align: Option<&str>, justify: Option<&str>
     };
 }
 
+/// A misspelt effect name silently plays as a fade; say so once when the theme loads.
+fn warn_unknown_effects(manifest: &SkinManifest) {
+    let anim = &manifest.animation;
+    let named = std::iter::once(("state_transition", &anim.state_transition))
+        .chain(std::iter::once(("modal_open", &anim.modal_open)))
+        .chain(anim.state_transitions.values().map(|v| ("state_transitions", v)));
+    for (field, effect) in named {
+        // `slide_fade` is the older spelling of `slide`.
+        if effect != "slide_fade" && !transition::EFFECTS.contains(&effect.as_str()) {
+            warn!(skin = %manifest.id, field, effect = %effect, "unknown transition effect, using fade");
+        }
+    }
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     1.0 - (1.0 - x).powi(3)
@@ -5872,5 +6090,217 @@ mod settings_panel_tests {
         assert!(has_cmd(&renderer, "sys:refresh_catalog"));
         assert!(has_cmd(&renderer, "sys:install_catalog:theme:halo-watch"));
         assert!(!has_cmd(&renderer, "sys:check_core_update"));
+    }
+}
+
+#[cfg(test)]
+mod transition_render_tests {
+    use super::*;
+
+    /// Two screens (`home`, `apps`) with three text rows each, switched by `set_state`.
+    fn fixture(animation: &str) -> (NativeSkinRenderer, WidgetStateStore) {
+        let manifest: SkinManifest = serde_json::from_str(&format!(
+            r##"{{
+              "schema_version": 3, "id": "fx", "name": "Fx", "version": "1.0.0",
+              "canvas": {{ "width": 400, "height": 400 }},
+              "colors": {{ "sky": {{ "label": "Sky", "accent": "#38bdf8" }} }},
+              "default_state": "home",
+              "animation": {animation},
+              "root": {{ "type": "col", "w": 400, "h": 400, "card": "bg", "children": [
+                {{ "type": "state_switch", "w": 400, "h": 300 }}
+              ] }},
+              "states": {{
+                "home": {{ "type": "col", "children": [
+                  {{ "type": "text", "text": "HOME-A" }},
+                  {{ "type": "text", "text": "HOME-B" }},
+                  {{ "type": "text", "text": "HOME-C" }}
+                ] }},
+                "apps": {{ "type": "col", "children": [
+                  {{ "type": "text", "text": "APPS-A" }},
+                  {{ "type": "text", "text": "APPS-B" }},
+                  {{ "type": "text", "text": "APPS-C" }}
+                ] }}
+              }}
+            }}"##
+        ))
+        .expect("manifest");
+        let mut renderer = NativeSkinRenderer::new(manifest, &SkinConfig::default()).expect("renderer");
+        renderer.tick_animations(10.0);
+        (renderer, WidgetStateStore::new())
+    }
+
+    fn draw(renderer: &mut NativeSkinRenderer, store: &WidgetStateStore) -> Vec<UiDrawCmd> {
+        renderer.render_gpu_commands(store).2.to_vec()
+    }
+
+    /// `(text, y, alpha)` of every text drawn.
+    fn texts(cmds: &[UiDrawCmd]) -> Vec<(String, f32, u8)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                UiDrawCmd::Text { text, y, rgba, .. } => Some((text.clone(), *y, rgba[3])),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count(cmds: &[UiDrawCmd], pred: fn(&UiDrawCmd) -> bool) -> usize {
+        cmds.iter().filter(|c| pred(c)).count()
+    }
+
+    #[test]
+    fn scale_effect_wraps_the_screen_in_a_balanced_transform_until_it_settles() {
+        let (mut r, store) = fixture(r#"{ "transition_ms": 200, "state_transition": "zoom_in" }"#);
+        r.execute_command("set_state:apps");
+        r.tick_animations(0.05);
+        let mid = draw(&mut r, &store);
+        let pushes = count(&mid, |c| matches!(c, UiDrawCmd::PushTransform { .. }));
+        let pops = count(&mid, |c| matches!(c, UiDrawCmd::PopTransform));
+        assert_eq!((pushes, pops), (1, 1));
+        assert!(texts(&mid).iter().any(|(t, _, _)| t == "APPS-A"));
+
+        r.tick_animations(1.0);
+        let done = draw(&mut r, &store);
+        assert_eq!(count(&done, |c| matches!(c, UiDrawCmd::PushTransform { .. })), 0);
+        assert!(texts(&done).iter().all(|(_, _, a)| *a > 200), "settled screen is fully opaque");
+    }
+
+    #[test]
+    fn wipe_effect_clips_and_the_cpu_renderer_still_draws() {
+        let (mut r, store) = fixture(r#"{ "transition_ms": 200, "state_transition": "wipe_right" }"#);
+        r.execute_command("set_state:apps");
+        r.tick_animations(0.05);
+        let mid = draw(&mut r, &store);
+        let clip_w = mid.iter().find_map(|c| match c {
+            UiDrawCmd::PushClip { w, .. } => Some(*w),
+            _ => None,
+        });
+        assert!(matches!(clip_w, Some(w) if w > 0.0 && w < 400.0), "clip is partly open: {clip_w:?}");
+        assert_eq!(count(&mid, |c| matches!(c, UiDrawCmd::PopClip)), 1);
+        // No clip commands exist on the CPU path; it must simply render.
+        let (w, h, pixels, _) = r.render(&store);
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn old_screen_leaves_before_the_new_one_appears_when_an_exit_time_is_set() {
+        let (mut r, store) = fixture(
+            r#"{ "transition_ms": 200, "state_transition": "slide", "state_out_ms": 100 }"#,
+        );
+        let result = r.execute_command("set_state:apps");
+        assert!(matches!(result, Some(SkinUiCommand::StateChanged(s)) if s == "apps"));
+        r.tick_animations(0.04);
+        let leaving = texts(&draw(&mut r, &store));
+        assert!(leaving.iter().any(|(t, _, _)| t == "HOME-A"), "old screen still drawn");
+        assert!(!leaving.iter().any(|(t, _, _)| t == "APPS-A"));
+
+        r.tick_animations(0.08);
+        r.tick_animations(0.05);
+        let entering = texts(&draw(&mut r, &store));
+        assert!(entering.iter().any(|(t, _, _)| t == "APPS-A"), "new screen takes over");
+        assert!(!entering.iter().any(|(t, _, _)| t == "HOME-A"));
+    }
+
+    #[test]
+    fn cascade_brings_rows_in_one_after_another() {
+        let (mut r, store) = fixture(r#"{ "transition_ms": 400, "state_transition": "cascade" }"#);
+        r.execute_command("set_state:apps");
+        r.tick_animations(1.0);
+        let rest: Vec<f32> = texts(&draw(&mut r, &store)).iter().map(|(_, y, _)| *y).collect();
+
+        r.execute_command("set_state:home");
+        r.execute_command("set_state:apps");
+        r.tick_animations(0.12);
+        let mid = texts(&draw(&mut r, &store));
+        let alphas: Vec<u8> = mid.iter().map(|(_, _, a)| *a).collect();
+        assert!(alphas[0] > alphas[1] && alphas[1] > alphas[2], "later rows are fainter: {alphas:?}");
+        let lag: Vec<f32> = mid.iter().zip(&rest).map(|((_, y, _), r)| y - r).collect();
+        assert!(lag[0] < lag[2] && lag[2] > 0.0, "later rows are still lower: {lag:?}");
+
+        r.tick_animations(1.0);
+        let done: Vec<f32> = texts(&draw(&mut r, &store)).iter().map(|(_, y, _)| *y).collect();
+        assert_eq!(done, rest, "rows end exactly where the layout puts them");
+    }
+
+    #[test]
+    fn per_screen_effect_overrides_the_default() {
+        let (mut r, store) = fixture(
+            r#"{ "transition_ms": 200, "state_transition": "fade",
+                 "state_transitions": { "apps": "pop" } }"#,
+        );
+        r.execute_command("set_state:apps");
+        r.tick_animations(0.05);
+        let to_apps = draw(&mut r, &store);
+        assert_eq!(count(&to_apps, |c| matches!(c, UiDrawCmd::PushTransform { .. })), 1);
+
+        r.tick_animations(1.0);
+        r.execute_command("set_state:home");
+        r.tick_animations(0.05);
+        let to_home = draw(&mut r, &store);
+        assert_eq!(count(&to_home, |c| matches!(c, UiDrawCmd::PushTransform { .. })), 0);
+    }
+}
+
+#[cfg(test)]
+mod backdrop_opacity_tests {
+    use super::*;
+
+    fn fixture() -> (NativeSkinRenderer, WidgetStateStore) {
+        let manifest: SkinManifest = serde_json::from_str(
+            r##"{
+              "schema_version": 3, "id": "bd", "name": "Bd", "version": "1.0.0",
+              "canvas": { "width": 300, "height": 300 },
+              "colors": { "sky": { "label": "Sky", "accent": "#38bdf8" } },
+              "root": { "type": "col", "w": 300, "h": 300, "card": "bg", "children": [
+                { "type": "text", "text": "LABEL" },
+                { "type": "row", "w": 100, "h": 40, "card": "accent", "solid": true, "children": [] }
+              ] },
+              "states": {}
+            }"##,
+        )
+        .expect("manifest");
+        let mut renderer = NativeSkinRenderer::new(manifest, &SkinConfig::default()).expect("renderer");
+        renderer.tick_animations(10.0);
+        (renderer, WidgetStateStore::new())
+    }
+
+    /// Alpha of the root card, the `solid` card and the text.
+    fn alphas(r: &mut NativeSkinRenderer, store: &WidgetStateStore) -> (u8, u8, u8) {
+        let cmds = r.render_gpu_commands(store).2.to_vec();
+        let cards: Vec<(f32, u8)> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCmd::RoundedCard { w, fill_rgba, .. } => Some((*w, fill_rgba[3])),
+                _ => None,
+            })
+            .collect();
+        let root = cards.iter().find(|(w, _)| *w > 200.0).expect("root card").1;
+        let solid = cards.iter().find(|(w, _)| *w < 200.0).expect("solid card").1;
+        let text = cmds
+            .iter()
+            .find_map(|c| match c {
+                UiDrawCmd::Text { rgba, .. } => Some(rgba[3]),
+                _ => None,
+            })
+            .expect("text");
+        (root, solid, text)
+    }
+
+    #[test]
+    fn setting_thins_the_background_card_but_not_text_or_solid_cards() {
+        let (mut r, store) = fixture();
+        let (root_full, solid_full, text_full) = alphas(&mut r, &store);
+
+        r.set_backdrop_opacity(0.4);
+        assert!(r.needs_render(&store), "changing the setting redraws the panel");
+        let (root, solid, text) = alphas(&mut r, &store);
+        let expected = (root_full as f32 * 0.4).round() as i16;
+        assert!((root as i16 - expected).abs() <= 1, "root card {root} vs {expected}");
+        assert_eq!(solid, solid_full);
+        assert_eq!(text, text_full);
+
+        r.set_backdrop_opacity(0.0);
+        let (root, _, text) = alphas(&mut r, &store);
+        assert_eq!(root, 0, "background can be removed entirely");
+        assert_eq!(text, text_full);
     }
 }

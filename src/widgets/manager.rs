@@ -668,8 +668,8 @@ impl ManagedWidgetSupervisor {
             },
             UnifiedSettingItem {
                 section: "DISPLAY".into(),
-                label: i18n.t("settings.opacity", "Opacity"),
-                value: format!("{}%", (app_cfg.wrist.opacity.clamp(0.25, 1.0) * 100.0).round() as i32),
+                label: i18n.t("settings.opacity", "Background Opacity"),
+                value: format!("{}%", (app_cfg.wrist.opacity.clamp(0.0, 1.0) * 100.0).round() as i32),
                 control: "step".into(),
                 action_cmd: None,
                 dec_cmd: Some("sys:wrist_nudge:opacity:-0.1".into()),
@@ -1188,6 +1188,7 @@ pub fn build_widget_floating_window(
         radius: None,
         chamfer: None,
         shadow: false,
+        solid: false,
         children: vec![
             SkinNode::Text {
                 box_props: BoxProps::default(),
@@ -1280,6 +1281,7 @@ pub fn build_widget_floating_window(
                         radius: None,
                         chamfer: None,
                         shadow: false,
+                        solid: false,
                         children: vec![
                             SkinNode::Text {
                                 box_props: BoxProps::default(),
@@ -1377,6 +1379,7 @@ pub fn build_widget_floating_window(
                 radius: None,
                 chamfer: None,
                 shadow: false,
+                solid: false,
                 children: action_btns,
             });
         }
@@ -1424,6 +1427,7 @@ pub fn build_widget_floating_window(
             radius: frame.radius,
             chamfer: None,
             shadow: frame.shadow,
+            solid: false,
             children,
         },
         default_state,

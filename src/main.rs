@@ -872,7 +872,9 @@ fn handle_system_command(
                         cfg.wrist.width_meters = (cfg.wrist.width_meters + delta).clamp(0.08, 0.30)
                     }
                     "opacity" => {
-                        cfg.wrist.opacity = (cfg.wrist.opacity + delta).clamp(0.25, 1.0)
+                        // Background only, so it may go all the way down to "no background".
+                        let stepped = ((cfg.wrist.opacity + delta) * 10.0).round() / 10.0;
+                        cfg.wrist.opacity = stepped.clamp(0.0, 1.0)
                     }
                     _ => {}
                 }

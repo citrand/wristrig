@@ -15,6 +15,7 @@ use crate::config::{WristConfig, WristHand, WristPreset};
 use crate::events::DeviceBattery;
 use crate::skin::SkinAnchor;
 use crate::skin::d2d::UiDrawCmd;
+use crate::skin::transition;
 use crate::vr::gaze::{GazeHysteresis, GazeState};
 use crate::vr::input::VrInputManager;
 use crate::vr::openvr_ffi::{
@@ -92,6 +93,66 @@ struct ActiveResize {
     plane_mat: HmdMatrix34_t,
 }
 
+/// A floating window that was closed and is playing its close animation before it is destroyed.
+struct ClosingOverlay {
+    id: String,
+    slot: FloatingOverlaySlot,
+    progress: f32,
+    start_opacity: f32,
+}
+
+/// Easing curve a window open style uses.
+fn open_anim_easing(style: &str) -> &'static str {
+    match style {
+        "pop" => "back",
+        "drop" => "bounce",
+        _ => "out",
+    }
+}
+
+/// Pose of a floating window at `p` of its open animation (0 = start pose, 1 = at rest; curves
+/// that overshoot go past 1): `(width factor, metres along the window's right axis, metres up)`.
+fn open_anim_pose(style: &str, start_scale: f32, p: f32) -> (f32, f32, f32) {
+    let s0 = start_scale.clamp(0.5, 1.0);
+    let away = 1.0 - p;
+    match style {
+        "scale_fade" | "pop" => ((s0 + (1.0 - s0) * p).max(0.05), 0.0, 0.0),
+        "zoom_out" => ((1.0 + (1.0 - s0) * away).max(0.05), 0.0, 0.0),
+        "slide_up" => (1.0, 0.0, -0.045 * away),
+        "slide_down" => (1.0, 0.0, 0.045 * away),
+        "drop" => (1.0, 0.0, 0.09 * away),
+        "slide_left" => (1.0, 0.06 * away, 0.0),
+        "slide_right" => (1.0, -0.06 * away, 0.0),
+        _ => (1.0, 0.0, 0.0),
+    }
+}
+
+impl FloatingOverlaySlot {
+    /// Hand the open-animation pose at `p` to SteamVR.
+    unsafe fn apply_open_anim_pose(&self, ov: &crate::vr::openvr_ffi::VR_IVROverlay_FnTable, p: f32) {
+        let (width_factor, right, up) = open_anim_pose(&self.open_anim_style, self.open_anim_scale, p);
+        unsafe {
+            if matches!(self.open_anim_style.as_str(), "scale_fade" | "pop" | "zoom_out") {
+                let w = self.width_meters * width_factor;
+                let _ = (ov.SetOverlayWidthInMeters)(self.handle, w);
+                if let Some(vh) = self.video_handle {
+                    let _ = (ov.SetOverlayWidthInMeters)(vh, w);
+                }
+            } else if matches!(
+                self.open_anim_style.as_str(),
+                "slide_up" | "slide_down" | "drop" | "slide_left" | "slide_right"
+            ) {
+                let mut m = self.world_transform;
+                for row in 0..3 {
+                    m.m[row][3] += m.m[row][0] * right;
+                }
+                m.m[1][3] += up;
+                let _ = (ov.SetOverlayTransformAbsolute)(self.handle, TRACKING_UNIVERSE_STANDING, &m);
+            }
+        }
+    }
+}
+
 struct FloatingOverlaySlot {
     handle: VROverlayHandle_t,
     world_transform: HmdMatrix34_t,
@@ -100,6 +161,9 @@ struct FloatingOverlaySlot {
     open_anim_style: String,
     open_anim_ms: u32,
     open_anim_scale: f32,
+    /// `"none"`, `"fade"` or `"reverse"` (the open animation backwards).
+    close_anim_style: String,
+    close_anim_ms: u32,
     curvature: f32,
     locked: bool,
     canvas_width: u32,
@@ -151,6 +215,8 @@ pub struct OpenVrOverlayBackend {
     world_applied: bool,
     /// The user hid the main panel (long press); it stays hidden until toggled again.
     main_hidden: bool,
+    /// 1 = main panel shown, 0 = hidden; eases towards `main_hidden` so the panel fades.
+    main_hide_fade: f32,
     /// Floating windows that "hide everything" hid, to bring back on the next toggle.
     all_hidden_restore: Option<Vec<String>>,
     is_visible: bool,
@@ -161,6 +227,8 @@ pub struct OpenVrOverlayBackend {
     active_resize: Option<ActiveResize>,
     last_hmd_mat: Option<HmdMatrix34_t>,
     floating: HashMap<String, FloatingOverlaySlot>,
+    /// Closed windows still fading out.
+    closing: Vec<ClosingOverlay>,
     hud_notif_handle: Option<VROverlayHandle_t>,
     hud_notif_visible: bool,
     hud_notif_alpha: f32,
@@ -251,6 +319,7 @@ impl OpenVrOverlayBackend {
             attached_device: K_UN_TRACKED_DEVICE_INDEX_INVALID,
             world_applied: false,
             main_hidden: false,
+            main_hide_fade: 1.0,
             all_hidden_restore: None,
             is_visible: false,
             last_hover_targets: [None, None],
@@ -260,6 +329,7 @@ impl OpenVrOverlayBackend {
             active_resize: None,
             last_hmd_mat: None,
             floating: HashMap::new(),
+            closing: Vec::new(),
             hud_notif_handle: None,
             hud_notif_visible: false,
             hud_notif_alpha: 0.0,
@@ -378,6 +448,11 @@ impl OpenVrOverlayBackend {
         }
     }
 
+    /// How solid panel backgrounds should be drawn (the user's opacity setting).
+    pub fn backdrop_opacity(&self) -> f32 {
+        self.config.opacity.clamp(0.0, 1.0)
+    }
+
     /// Hide or show the main panel. Floating windows are left as they are.
     pub fn toggle_main_hidden(&mut self) -> bool {
         self.main_hidden = !self.main_hidden;
@@ -462,7 +537,8 @@ impl OpenVrOverlayBackend {
         open_anim_ms: u32,
         open_anim_scale: f32,
     ) -> Result<()> {
-        self.close_floating_window(id);
+        // The overlay key is reused, so the previous window must be gone before creating it.
+        self.close_floating_window_now(id);
 
         let key = CString::new(format!("wristrig.overlay.float.{id}")).expect("valid CString");
         let name = CString::new(format!("WristRig {id}")).expect("valid CString");
@@ -512,6 +588,8 @@ impl OpenVrOverlayBackend {
                 open_anim_style: open_anim_style.to_string(),
                 open_anim_ms,
                 open_anim_scale: open_anim_scale.clamp(0.5, 1.0),
+                close_anim_style: "fade".to_string(),
+                close_anim_ms: 140,
                 curvature: curvature.clamp(0.0, 1.0),
                 locked: false,
                 canvas_width: canvas_width.max(1),
@@ -543,31 +621,91 @@ impl OpenVrOverlayBackend {
         Ok(())
     }
 
-    pub fn close_floating_window(&mut self, id: &str) {
-        if let Some(mut slot) = self.floating.remove(id) {
-            unsafe {
-                let ov = &*self.client.overlay;
-                if let Some(vh) = slot.video_handle {
-                    let _ = (ov.ClearOverlayTexture)(vh);
-                    let _ = (ov.DestroyOverlay)(vh);
-                }
-                let _ = (ov.ClearOverlayTexture)(slot.handle);
-                let _ = (ov.DestroyOverlay)(slot.handle);
+    /// Destroy a window's overlays and keep its GPU devices for reuse.
+    fn destroy_floating_slot(&mut self, mut slot: FloatingOverlaySlot) {
+        unsafe {
+            let ov = &*self.client.overlay;
+            if let Some(vh) = slot.video_handle {
+                let _ = (ov.ClearOverlayTexture)(vh);
+                let _ = (ov.DestroyOverlay)(vh);
             }
-            #[cfg(target_os = "windows")]
-            {
-                slot.video_tex = None;
-                slot.video_local_tex = None;
-                if let Some(d) = slot.d3d11.take() {
-                    if !d.is_device_removed() {
-                        self.recycled_d3d11.push(d);
+            let _ = (ov.ClearOverlayTexture)(slot.handle);
+            let _ = (ov.DestroyOverlay)(slot.handle);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            slot.video_tex = None;
+            slot.video_local_tex = None;
+            if let Some(d) = slot.d3d11.take() {
+                if !d.is_device_removed() {
+                    self.recycled_d3d11.push(d);
+                }
+            }
+            if let Some(vd) = slot.video_d3d11.take() {
+                if !vd.is_device_removed() {
+                    self.recycled_video_d3d11.push(vd);
+                }
+            }
+        }
+    }
+
+    /// Close a window at once, skipping its close animation (also ends one that is playing).
+    pub fn close_floating_window_now(&mut self, id: &str) {
+        self.close_floating_window(id);
+        let mut i = 0;
+        while i < self.closing.len() {
+            if self.closing[i].id == id {
+                let done = self.closing.swap_remove(i);
+                self.destroy_floating_slot(done.slot);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Destroy every window that is still playing its close animation.
+    fn finish_closing_windows(&mut self) {
+        for done in std::mem::take(&mut self.closing) {
+            self.destroy_floating_slot(done.slot);
+        }
+    }
+
+    /// Set how a window leaves when it is closed: `"none"`, `"fade"` or `"reverse"`.
+    pub fn set_floating_close_anim(&mut self, id: &str, style: &str, ms: u32) {
+        if let Some(slot) = self.floating.get_mut(id) {
+            slot.close_anim_style = style.to_string();
+            slot.close_anim_ms = ms;
+        }
+    }
+
+    /// Close a window. It stops reacting at once; its overlay fades out first when the theme
+    /// asks for a close animation.
+    pub fn close_floating_window(&mut self, id: &str) {
+        if let Some(slot) = self.floating.remove(id) {
+            let animate = !slot.hidden
+                && slot.opacity > 0.02
+                && slot.close_anim_ms > 0
+                && slot.close_anim_style != "none";
+            if animate {
+                // An older copy of the same window may still be fading; it must not outlive this one.
+                let mut i = 0;
+                while i < self.closing.len() {
+                    if self.closing[i].id == id {
+                        let done = self.closing.swap_remove(i);
+                        self.destroy_floating_slot(done.slot);
+                    } else {
+                        i += 1;
                     }
                 }
-                if let Some(vd) = slot.video_d3d11.take() {
-                    if !vd.is_device_removed() {
-                        self.recycled_video_d3d11.push(vd);
-                    }
-                }
+                let start_opacity = slot.opacity;
+                self.closing.push(ClosingOverlay {
+                    id: id.to_string(),
+                    slot,
+                    progress: 0.0,
+                    start_opacity,
+                });
+            } else {
+                self.destroy_floating_slot(slot);
             }
             for slot_hover in &mut self.last_hover_targets {
                 let matches_closed = match slot_hover.as_ref() {
@@ -591,7 +729,8 @@ impl OpenVrOverlayBackend {
     }
 
     pub fn has_floating_windows(&self) -> bool {
-        self.floating.values().any(|s| !s.hidden)
+        // A window that is still fading out needs full-rate ticks too.
+        self.floating.values().any(|s| !s.hidden) || !self.closing.is_empty()
     }
 
     /// Hide or show an existing floating window (and its GPU video overlay) without losing
@@ -1216,8 +1355,37 @@ impl OpenVrOverlayBackend {
         // Smoothly fade in and track global opacity for all visible 3D floating windows.
         // For video-backed floating windows (Desktop / PWA), auto-hide the toolbar unless
         // the user is hovering or grabbing that window.
+        // Closed windows fade out (optionally playing their open animation backwards), then go.
+        if !self.closing.is_empty() {
+            let mut i = 0;
+            while i < self.closing.len() {
+                let c = &mut self.closing[i];
+                let dur_secs = (c.slot.close_anim_ms as f32 / 1000.0).max(0.02);
+                c.progress = (c.progress + dt_secs / dur_secs).min(1.0);
+                let gone = transition::ease("out", c.progress);
+                let alpha = (c.start_opacity * (1.0 - gone)).clamp(0.0, 1.0);
+                unsafe {
+                    let ov = &*self.client.overlay;
+                    if c.slot.close_anim_style == "reverse" {
+                        c.slot.apply_open_anim_pose(ov, 1.0 - gone);
+                    }
+                    let _ = (ov.SetOverlayAlpha)(c.slot.handle, alpha);
+                    if let Some(vh) = c.slot.video_handle {
+                        let _ = (ov.SetOverlayAlpha)(vh, alpha);
+                    }
+                }
+                if c.progress >= 1.0 {
+                    let done = self.closing.swap_remove(i);
+                    self.destroy_floating_slot(done.slot);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         let now_inst = std::time::Instant::now();
-        let target_opacity = self.config.opacity.clamp(0.25, 1.0);
+        // The opacity setting thins panel backgrounds inside the renderer; overlays stay solid.
+        let target_opacity = 1.0f32;
         for slot in self.floating.values_mut() {
             if slot.hidden {
                 continue;
@@ -1226,27 +1394,13 @@ impl OpenVrOverlayBackend {
                 let dur_secs = (slot.open_anim_ms as f32 / 1000.0).max(0.02);
                 slot.open_anim = (slot.open_anim + dt_secs / dur_secs).min(1.0);
                 let t = slot.open_anim;
-                let eased = 1.0 - (1.0 - t).powi(3);
-                let anim_alpha = (target_opacity * eased).clamp(0.0, 1.0);
+                // Opacity always eases in plainly; the pose follows the style's own curve.
+                let anim_alpha = (target_opacity * transition::ease("out", t)).clamp(0.0, 1.0);
                 slot.opacity = anim_alpha;
+                let pose_p = transition::ease(open_anim_easing(&slot.open_anim_style), t);
                 unsafe {
                     let ov = &*self.client.overlay;
-                    if slot.open_anim_style == "scale_fade" {
-                        let start_s = slot.open_anim_scale.clamp(0.5, 1.0);
-                        let anim_w = slot.width_meters * (start_s + (1.0 - start_s) * eased);
-                        let _ = (ov.SetOverlayWidthInMeters)(slot.handle, anim_w);
-                        if let Some(vh) = slot.video_handle {
-                            let _ = (ov.SetOverlayWidthInMeters)(vh, anim_w);
-                        }
-                    } else if slot.open_anim_style == "slide_up" {
-                        let mut m = slot.world_transform;
-                        m.m[1][3] -= (1.0 - eased) * 0.045;
-                        let _ = (ov.SetOverlayTransformAbsolute)(
-                            slot.handle,
-                            TRACKING_UNIVERSE_STANDING,
-                            &m,
-                        );
-                    }
+                    slot.apply_open_anim_pose(ov, pose_p);
                     if let Some(vh) = slot.video_handle {
                         let _ = (ov.SetOverlayAlpha)(vh, anim_alpha);
                     } else {
@@ -1346,14 +1500,22 @@ impl OpenVrOverlayBackend {
         );
         // On the head or in the play space there is no wrist to raise: the panel stays shown.
         let always_shown = !self.config.hand.is_controller() && overlay_world_opt.is_some();
-        let base_vis = if self.main_hidden {
-            0.0
-        } else if grabbing_main || always_shown {
+        // Hiding and showing the panel by hand fades over 0.2 s instead of blinking.
+        let hide_target = if self.main_hidden { 0.0 } else { 1.0 };
+        if self.main_hide_fade != hide_target {
+            let step = dt_secs / 0.2;
+            self.main_hide_fade = if hide_target > self.main_hide_fade {
+                (self.main_hide_fade + step).min(1.0)
+            } else {
+                (self.main_hide_fade - step).max(0.0)
+            };
+        }
+        let base_vis = if grabbing_main || always_shown {
             1.0
         } else {
             gaze.opacity
-        };
-        self.apply_visibility(base_vis * self.config.opacity.clamp(0.25, 1.0));
+        } * transition::ease("in_out", self.main_hide_fade);
+        self.apply_visibility(base_vis);
 
         // Dual-hand raycast: opposite hand can hit both wrist + floating windows;
         // wrist hand can also hit all 3D floating windows (enables two-handed typing on keyboards).
@@ -2180,6 +2342,7 @@ impl OpenVrOverlayBackend {
 impl Drop for OpenVrOverlayBackend {
     fn drop(&mut self) {
         self.close_all_floating_windows();
+        self.finish_closing_windows();
         unsafe {
             for dot in self.dot_handles.into_iter().flatten() {
                 let _ = ((*self.client.overlay).DestroyOverlay)(dot);

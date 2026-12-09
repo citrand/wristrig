@@ -80,6 +80,37 @@ pub enum UiDrawCmd {
         stroke_rgba: [u8; 4],
         stroke_width: f32,
     },
+    /// Apply a 2D affine transform (`[m11, m12, m21, m22, dx, dy]`, row-vector convention) to
+    /// everything drawn until the matching `PopTransform`. Nested transforms combine.
+    PushTransform {
+        m: [f32; 6],
+    },
+    PopTransform,
+    /// Limit drawing to a rectangle until the matching `PopClip`.
+    PushClip {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    PopClip,
+}
+
+/// `a` applied first, then `b` (row-vector 3x2 matrices).
+pub fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+/// Scale by `(sx, sy)` around the point `(px, py)`.
+pub fn scale_about(sx: f32, sy: f32, px: f32, py: f32) -> [f32; 6] {
+    [sx, 0.0, 0.0, sy, px * (1.0 - sx), py * (1.0 - sy)]
 }
 
 #[cfg(target_os = "windows")]
@@ -347,8 +378,41 @@ impl D2dGpuSurface {
                 a: 0.0,
             }));
 
+            const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            let mut transforms: Vec<[f32; 6]> = Vec::new();
+            let mut open_clips = 0usize;
+
             for cmd in cmds {
                 match cmd {
+                    UiDrawCmd::PushTransform { m } => {
+                        let current = transforms.last().copied().unwrap_or(IDENTITY);
+                        let combined = mul_affine(*m, current);
+                        transforms.push(combined);
+                        dc.SetTransform(combined.as_ptr() as *const _);
+                    }
+                    UiDrawCmd::PopTransform => {
+                        transforms.pop();
+                        let current = transforms.last().copied().unwrap_or(IDENTITY);
+                        dc.SetTransform(current.as_ptr() as *const _);
+                    }
+                    UiDrawCmd::PushClip { x, y, w, h } => {
+                        dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: *x,
+                                top: *y,
+                                right: x + w.max(0.0),
+                                bottom: y + h.max(0.0),
+                            },
+                            windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+                        );
+                        open_clips += 1;
+                    }
+                    UiDrawCmd::PopClip => {
+                        if open_clips > 0 {
+                            dc.PopAxisAlignedClip();
+                            open_clips -= 1;
+                        }
+                    }
                     UiDrawCmd::SoftShadow {
                         x,
                         y,
@@ -613,6 +677,12 @@ impl D2dGpuSurface {
                     }
                 }
             }
+
+            // Leave nothing behind for the next frame if a command list was unbalanced.
+            for _ in 0..open_clips {
+                dc.PopAxisAlignedClip();
+            }
+            dc.SetTransform(IDENTITY.as_ptr() as *const _);
 
             dc.EndDraw(None, None)
                 .context("ID2D1DeviceContext::EndDraw failed")?;

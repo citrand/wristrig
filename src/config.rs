@@ -310,6 +310,7 @@ pub struct WristConfig {
     pub world_rotation: [f32; 3],
     #[serde(default = "default_width_meters")]
     pub width_meters: f32,
+    /// How solid panel backgrounds are (0..1). Text, icons and controls are always drawn solid.
     #[serde(default = "default_opacity")]
     pub opacity: f32,
     #[serde(default = "default_curvature")]

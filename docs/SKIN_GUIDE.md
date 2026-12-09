@@ -33,6 +33,11 @@ Activate your theme in `wristrig.json` (`"active": "my-theme"`) or select it dir
     "window_open": "scale_fade",
     "window_open_ms": 200,
     "window_open_scale": 0.88,
+    "window_close": "reverse",
+    "state_transition": "slide",
+    "state_transitions": { "settings": "zoom_in" },
+    "state_out_ms": 90,
+    "modal_open": "pop",
     "swipe_transition": "slide_fade",
     "swipe_distance_px": 110.0,
     "swipe_rubber_band": true
@@ -79,11 +84,44 @@ Activate your theme in `wristrig.json` (`"active": "my-theme"`) or select it dir
 }
 ```
 
+### Background Opacity (user setting)
+The user's **Background Opacity** setting (Settings → Display) thins the panel *background* only:
+- The `card` fill, border and shadow of every `row` / `col` follow it. Add `"solid": true` to a card that must stay as drawn.
+- An `image` follows it only when it has `"backdrop": true` (a wallpaper under the content). Other pictures are content and stay solid.
+- Text, icons, rings, buttons and everything else are never thinned by the setting. To make a button or tile see-through, give it a translucent colour in the theme (`#RRGGBBAA`).
+- The setting multiplies the theme's own alpha, so a glass theme stays glass and gets lighter from there. `0%` removes the background entirely.
+
 ### Anchor, Animations, Icons & 4-Way Swipe
 - **`anchor`**: `"top"` (default — keeps the top edge fixed when height changes), `"bottom"`, or `"center"`.
 - **`animation`**:
-  - `transition_ms` / `hover_ms`: State fade and button hover glow durations (`0` for instant).
-  - `window_open`: `"none"`, `"fade"` (default), `"scale_fade"`, or `"slide_up"` (+ `window_open_ms`, `window_open_scale`).
+  - `transition_ms` / `hover_ms`: Screen transition and button hover glow durations (`0` for instant).
+  - `state_transition`: effect played when a button switches the screen (`set_state`). Default `"fade"`.
+
+    | Effect | What it does |
+    |---|---|
+    | `none` | Swaps at once |
+    | `fade` | Fades in |
+    | `slide` | Slides in from the right when going to a later screen, from the left when going back (order from `swipe.order`; without it, returning to `default_state` counts as back) |
+    | `slide_left` / `slide_right` / `slide_up` / `slide_down` | Slides in, moving in that direction |
+    | `zoom_in` / `zoom_out` | Grows from slightly smaller / shrinks from slightly larger |
+    | `pop` | Grows past full size and settles |
+    | `drop` | Falls in from above and bounces |
+    | `flip_x` / `flip_y` | Opens from a thin line, like a card turning |
+    | `wipe_left` / `wipe_right` / `wipe_up` / `wipe_down` | Uncovers the screen in that direction |
+    | `curtain` | Opens from the middle to both sides |
+    | `reveal` | Opens from the centre outwards |
+    | `flicker` | Flashes unevenly, then steady (old tube / terminal) |
+    | `cascade` | The children of the screen's root `row` / `col` rise in one after another |
+
+    Travel distance of the slide effects is `swipe_distance_px`. Effects that scale or clip
+    (`zoom_*`, `pop`, `flip_*`, `wipe_*`, `curtain`, `reveal`) need the GPU renderer; the CPU
+    fallback shows a fade instead.
+  - `state_transitions`: effect per target screen, e.g. `{ "settings": "zoom_in", "home": "slide_right" }`.
+  - `state_out_ms`: time the old screen takes to leave (the same effect backwards) before the new one appears. Default `0`: only the new screen animates.
+  - `easing`: `"out"`, `"linear"`, `"in"`, `"in_out"`, `"back"` (overshoot), `"bounce"`, `"elastic"`. Unset uses each effect's own curve (`pop` → `back`, `drop` → `bounce`, others → `out`).
+  - `modal_open`: effect for in-panel modals, same names as `state_transition` (default `"fade"`).
+  - `window_open`: `"none"`, `"fade"` (default), `"scale_fade"`, `"pop"`, `"zoom_out"`, `"slide_up"`, `"slide_down"`, `"slide_left"`, `"slide_right"`, or `"drop"` (+ `window_open_ms`, `window_open_scale`).
+  - `window_close`: `"none"`, `"fade"` (default), or `"reverse"` (the open animation backwards) (+ `window_close_ms`, default `140`).
   - `swipe_transition`: `"none"`, `"fade"` (default), `"slide"`, or `"slide_fade"` (+ `swipe_distance_px`, `swipe_rubber_band`).
 - **`icons` / `icon_style` / `icon_color`**:
   - Override any app/icon ID with a theme-relative PNG path (`"icons/obs.png"`) or custom text glyph, or simply drop `themes/<id>/icons/<app_id>.png`.
@@ -118,7 +156,7 @@ Any node except `spacer` may also carry **`x`** and/or **`y`** (canvas pixels). 
 
 | Node `type` | Key Properties |
 |---|---|
-| `row` / `col` | `gap`, `padding`, `align` (`start`/`center`/`end`/`stretch`), `justify` (`start`/`center`/`end`/`between`/`around`), `card`, `border`, `radius`, `chamfer`, `shadow`, `children` |
+| `row` / `col` | `gap`, `padding`, `align` (`start`/`center`/`end`/`stretch`), `justify` (`start`/`center`/`end`/`between`/`around`), `card`, `border`, `radius`, `chamfer`, `shadow`, `solid`, `children` |
 | `state_switch` | Renders `states.<active_state>` with theme-configured fade/slide transition |
 | `spacer` | `flex` (default `1`) |
 | `text` | `text` (`{widget.key}` templates), `size`, `font` (`"ui"`/`"mono"`), `color`, `align` (`"left"`/`"center"`) |
@@ -131,7 +169,7 @@ Any node except `spacer` may also carry **`x`** and/or **`y`** (canvas pixels). 
 | `tabs` | Segmented tab bar: `items` (`[{ label, state, on_click }]`), `style` (`"pill"`/`"underline"`) |
 | `slider` | Interactive drag/click slider: `value_key`, `min`, `max`, `label`, `color`, `on_change` (supports `{value}`) |
 | `dropdown` | Standalone popup selector: `label`, `value_key`, `options` (or `items_key`), `on_select` (supports `{value}`, `{index}`) |
-| `icon` / `image` | `name`, `size`, `color` / `src` (theme-relative PNG), `opacity` |
+| `icon` / `image` | `name`, `size`, `color` / `src` (theme-relative PNG), `opacity`, `backdrop` |
 | `home_board` | Customizable drag-and-drop home screen grid (`columns`, `rows`, `gap`, `padding`, `header_height`, `title_size`, `edit_button_w/h`, `show_edit_button`) |
 | `favorites_bar` | Pinned app dock (`max_items`, `shape`, `gap`, `empty_text`) |
 | `widget_embed` | Inline app widget (`widget_id`, `variant`, `empty_text`) |

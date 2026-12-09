@@ -2,7 +2,7 @@
   "settings.language": "言語",
   "settings.theme": "テーマ",
   "settings.hand": "取り付け先",
-  "settings.opacity": "透明度",
+  "settings.opacity": "背景の濃さ",
   "settings.popup_alerts": "画面内通知",
   "settings.alert_position": "通知の表示位置",
   "settings.alert_duration": "通知の表示時間",

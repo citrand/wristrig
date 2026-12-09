@@ -687,10 +687,13 @@ pub fn spawn_vr_runtime(
                 }
 
                 // Advance 90Hz fade-in, height easing, and hover animations for wrist + floating windows.
+                let backdrop_opacity = backend.backdrop_opacity();
+                renderer.set_backdrop_opacity(backdrop_opacity);
                 if !tick.gaze.low_power {
                     renderer.tick_animations(dt);
                 }
                 for (win_id, fr) in floating_renderers.iter_mut() {
+                    fr.set_backdrop_opacity(backdrop_opacity);
                     if !floating_hidden.contains(win_id) {
                         fr.tick_animations(dt);
                     }
@@ -993,6 +996,7 @@ fn open_floating_def(
                 warn!(window = %win_id, error = %err, "failed to open 3D floating overlay");
                 return;
             }
+            backend.set_floating_close_anim(win_id, &anim.window_close, anim.window_close_ms);
             let pct = (win_def.curvature * 100.0).round() as i32;
             store.set(
                 "_win",

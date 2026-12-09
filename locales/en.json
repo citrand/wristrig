@@ -2,7 +2,7 @@
   "settings.language": "Language",
   "settings.theme": "Theme",
   "settings.hand": "Mount On",
-  "settings.opacity": "Opacity",
+  "settings.opacity": "Background Opacity",
   "settings.popup_alerts": "Popup Alerts",
   "settings.alert_position": "Alert Position",
   "settings.alert_duration": "Alert Duration",
